@@ -4,6 +4,7 @@
 - Update: Bitcoin Core v29.5 (security fixes) [details](https://bitcoincore.org/en/releases/29.5/)
 - Update: Bitcoin Core v32.1 (optional tested update) [details](https://bitcoincore.org/en/releases/32.1/)
 - Update: LND v0.21.8-beta [details](https://github.com/lightningnetwork/lnd/releases/tag/v0.21.8-beta)
+- Info: JoinMarket (JoininBox) and Jam are no longer offered as new installs in SERVICES because JoinMarket is archived upstream. Existing installs keep working, get updates and can still be switched off.
 
 ## What's new in Version 1.12.1 of RaspiBlitz?
 
