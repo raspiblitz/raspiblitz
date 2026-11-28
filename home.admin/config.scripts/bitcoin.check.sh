@@ -71,24 +71,12 @@ if [ "$1" == "prestart" ]; then
   echo "# make sure entry(${bitcoinlog_entry}) has the correct value(${bitcoinlog_path})"
   sed -i "s|^${bitcoinlog_entry}=.*|${bitcoinlog_entry}=${bitcoinlog_path}|g" /mnt/hdd/app-data/bitcoin/bitcoin.conf
 
-  # make sure wallet directory entry exists and points to app-data
-  echo "# make sure entry(walletdir) is set"
-  # Set the RaspiBlitz wallet directory. Core 30+ cannot autoload the old
-  # BDB wallet. JoinMarket loads its descriptor wallet through RPC instead.
-  sed -i '/^main.walletdir=/d' /mnt/hdd/app-data/bitcoin/bitcoin.conf
-  sed -i '/^walletdir=/d' /mnt/hdd/app-data/bitcoin/bitcoin.conf
-  echo "main.walletdir=/mnt/hdd/app-data/bitcoin/wallets" >> /mnt/hdd/app-data/bitcoin/bitcoin.conf
-  if /usr/bin/python3 /home/admin/config.scripts/joinmarket.wallet.py modern; then
-    # A wallet already converted to SQLite can still be named wallet.dat.
-    legacyWallet=/mnt/hdd/app-data/bitcoin/wallets/wallet.dat
-    if [ -d "$legacyWallet" ]; then
-      legacyWallet="$legacyWallet/wallet.dat"
-    fi
-    if ! head -c15 "$legacyWallet" 2>/dev/null | grep -Fxq 'SQLite format 3'; then
-      sed -i '/^main\.wallet=wallet\.dat[[:space:]]*$/d' /mnt/hdd/app-data/bitcoin/bitcoin.conf
-    fi
-  else
-    sed -i '/^main.wallet=/d; /^wallet=/d' /mnt/hdd/app-data/bitcoin/bitcoin.conf
+  # Core 30+ skips legacy BDB wallets during startup. Keep the configured
+  # wallet directory so the backup and the daemon use the same location.
+  if ! /usr/bin/python3 /home/admin/config.scripts/joinmarket.wallet.py modern; then
+    echo "# make sure entry(walletdir) is set"
+    sed -i '/^main\.walletdir=/d; /^walletdir=/d; /^main\.wallet=/d; /^wallet=/d' /mnt/hdd/app-data/bitcoin/bitcoin.conf
+    echo "main.walletdir=/mnt/hdd/app-data/bitcoin/wallets" >> /mnt/hdd/app-data/bitcoin/bitcoin.conf
     echo "main.wallet=wallet.dat" >> /mnt/hdd/app-data/bitcoin/bitcoin.conf
   fi
 

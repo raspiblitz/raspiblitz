@@ -17,6 +17,7 @@ from pathlib import Path
 
 
 DATA = Path("/mnt/hdd/app-data")
+CORE_STORAGE = Path("/mnt/hdd/app-storage/bitcoin")
 CORE_CONF = DATA / "bitcoin/bitcoin.conf"
 JM_CONF = DATA / ".joinmarket/joinmarket.cfg"
 LEGACY_WALLET = "wallet.dat"
@@ -24,7 +25,13 @@ DESCRIPTOR_WALLET = "watch-only-descriptor-wallet"
 USER_SCRIPT = Path(__file__).resolve()
 ASSETS = USER_SCRIPT.parent.parent / "assets"
 SYSTEMD = Path("/etc/systemd/system")
-RPC_PORTS = {"mainnet": 8332, "testnet": 18332, "signet": 38332, "regtest": 18443}
+CORE_NETWORKS = {
+    "main": (8332, ""),
+    "test": (18332, "testnet3"),
+    "signet": (38332, "signet"),
+    "regtest": (18443, "regtest"),
+}
+JOINMARKET_NETWORKS = {"mainnet": "main", "testnet": "test", "signet": "signet", "regtest": "regtest"}
 
 
 def modern_core(version=None):
@@ -51,7 +58,7 @@ def local_blockchain():
     chain = config["BLOCKCHAIN"]
     if chain.get("rpc_host", "localhost") not in ("127.0.0.1", "localhost", "::1"):
         return None
-    if chain.get("blockchain_source", "bitcoin-rpc") not in ("bitcoin-rpc", "bitcoin-rpc-no-history"):
+    if chain.get("blockchain_source", "bitcoin-rpc") not in ("bitcoin-rpc", "bitcoin-rpc-no-history", "regtest"):
         return None
     return chain
 
@@ -62,17 +69,54 @@ def local_wallet():
 
 
 def rpc_port(settings):
-    port = settings.get("rpc_port") or RPC_PORTS.get(settings.get("network", "mainnet"))
-    if not port:
+    port = settings.get("rpc_port")
+    if port:
+        return int(port)
+    chain = JOINMARKET_NETWORKS.get(settings.get("network", "mainnet"))
+    if chain is None:
         raise ValueError("JoinMarket RPC port is missing")
-    return int(port)
+    return CORE_NETWORKS[chain][0]
+
+
+def core_chain(options, settings):
+    selected = {
+        chain for network, chain in JOINMARKET_NETWORKS.items()
+        if network != "mainnet" and options.get(network) in ("", "1")
+    }
+    if options.get("chain"):
+        selected.add(options["chain"])
+    if options.get("testnet4") in ("", "1"):
+        selected.add("testnet4")
+    if len(selected) > 1:
+        raise ValueError("Bitcoin Core configuration selects multiple networks")
+    # The parallel tbitcoind and sbitcoind services select their network on
+    # the command line. In a shared config, JoinMarket specifies which to use.
+    network = settings.get("network", "mainnet")
+    chain = next(iter(selected), JOINMARKET_NETWORKS.get(network))
+    if chain not in CORE_NETWORKS:
+        raise ValueError("Back up the legacy wallet separately for this Bitcoin Core network")
+    return chain
+
+
+def loopback_ports(bindings, default_port, rpc_host):
+    ipv4 = {"127.0.0.1", "0.0.0.0"}
+    ipv6 = {"::1", "::"}
+    addresses = {"127.0.0.1": ipv4, "::1": ipv6, "localhost": ipv4 | ipv6 | {"localhost"}}
+    for binding in bindings:
+        host, separator, port = binding.rpartition(":")
+        # An IPv6 address is bracketed when it has an explicit port.
+        if not separator or (":" in host and not host.endswith("]")):
+            host, port = binding, default_port
+        if host.strip("[]") in addresses[rpc_host]:
+            yield int(port)
 
 
 def require_raspiblitz_wallet(settings):
-    """Limit legacy migration to the local Core instance whose files we back up."""
+    """Validate the local Core endpoint and return its managed wallet directory."""
     with regular_file(CORE_CONF) as stream:
         lines = stream.read().decode("utf-8").splitlines()
     options = {}
+    rpc_bindings = {}
     section = ""
     for line in lines:
         line = line.partition("#")[0].strip()
@@ -80,17 +124,56 @@ def require_raspiblitz_wallet(settings):
             section = line[1:-1]
         elif "=" in line:
             key, _, value = line.partition("=")
-            options[f"{section}.{key.strip()}" if section else key.strip()] = value.strip()
-    chain = "regtest" if options.get("regtest") == "1" else "main"
-    default_port = RPC_PORTS["regtest" if chain == "regtest" else "mainnet"]
-    expected_port = int(options.get(f"{chain}.rpcport", options.get("rpcport", default_port)))
-    if rpc_port(settings) != expected_port:
+            name = f"{section}.{key.strip()}" if section else key.strip()
+            options.setdefault(name, value.strip())
+            if name.rsplit(".", 1)[-1] == "rpcbind":
+                rpc_bindings.setdefault(name, []).append(value.strip())
+    chain = core_chain(options, settings)
+    if "includeconf" in options or f"{chain}.includeconf" in options:
+        raise ValueError("Back up and migrate the legacy wallet separately when Bitcoin Core uses includeconf")
+    default_port, subdirectory = CORE_NETWORKS[chain]
+    # rpcport and walletdir in the default section apply to mainnet only.
+    expected_port = options.get(f"{chain}.rpcport")
+    walletdir = options.get(f"{chain}.walletdir")
+    bindings = rpc_bindings.get(f"{chain}.rpcbind", [])
+    if chain == "main":
+        expected_port = expected_port or options.get("rpcport")
+        walletdir = walletdir or options.get("walletdir")
+        bindings = [*bindings, *rpc_bindings.get("rpcbind", [])]
+    expected_port = int(expected_port or default_port)
+    expected_ports = {expected_port}
+    # The primary Testnet setup binds port 8332 through rpcbind. Core
+    # honors these explicit ports when rpcallowip enables the binds.
+    if bindings and (options.get(f"{chain}.rpcallowip") or options.get("rpcallowip")):
+        expected_ports = set(loopback_ports(bindings, expected_port, settings.get("rpc_host", "localhost")))
+    if rpc_port(settings) not in expected_ports:
         raise ValueError("Back up and migrate the configured JoinMarket wallet on its own Core instance")
-    walletdir = options.get(f"{chain}.walletdir", options.get("walletdir"))
-    if walletdir and Path(walletdir).resolve() not in (
-        CORE_CONF.parent.resolve(), (CORE_CONF.parent / "wallets").resolve(),
-    ):
+
+    data_dir = CORE_CONF.parent
+    storage_dir = CORE_STORAGE / subdirectory
+    if walletdir:
+        allowed = (
+            data_dir / "wallets", data_dir,
+            data_dir / subdirectory / "wallets", data_dir / subdirectory,
+            storage_dir / "wallets", storage_dir,
+        )
+        configured = Path(walletdir)
+        for candidate in allowed:
+            # Only the provisioned mount links may be resolved. Any link
+            # below a mount is rejected by the descriptor-relative open.
+            root = DATA if candidate.is_relative_to(DATA) else CORE_STORAGE.parent
+            if configured in (candidate, root.resolve() / candidate.relative_to(root)):
+                return candidate
         raise ValueError("Back up and migrate the legacy wallet in its custom Core wallet directory")
+    # All RaspiBlitz Core services set -datadir to the shared STORAGE directory.
+    wallets = storage_dir / "wallets"
+    try:
+        with open_wallet_path(wallets) as descriptor:
+            if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                return wallets
+    except FileNotFoundError:
+        pass
+    return storage_dir
 
 
 @contextmanager
@@ -133,11 +216,24 @@ def backup_directory():
             os.close(descriptor)
 
 
+def wallet_source(path):
+    try:
+        return DATA, path.relative_to(DATA)
+    except ValueError:
+        return CORE_STORAGE, path.relative_to(CORE_STORAGE)
+
+
 @contextmanager
 def open_wallet_path(path):
-    """Open a path under app-data without following application-owned links."""
-    components = path.relative_to(DATA).parts
-    parent = os.open(DATA, os.O_RDONLY | os.O_DIRECTORY)
+    """Open a managed path without following application-owned links."""
+    root, relative = wallet_source(path)
+    if root == CORE_STORAGE:
+        # Provisioning links app-storage to the storage mount. Pin that
+        # directory and open the bitcoin subdirectory without following links.
+        root = CORE_STORAGE.parent
+        relative = path.relative_to(root)
+    components = relative.parts
+    parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     descriptors = [parent]
     try:
         for component in components[:-1]:
@@ -211,20 +307,22 @@ def backup_legacy_wallet(core_already_started=False):
     settings = local_blockchain()
     if settings is None:
         raise ValueError("JoinMarket is no longer configured for this node")
-    require_raspiblitz_wallet(settings)
-    core_wallets = [
-        *wallet_files(CORE_CONF.parent / "wallets" / LEGACY_WALLET),
-        *wallet_files(CORE_CONF.parent / LEGACY_WALLET),
-    ]
+    wallet_dir = require_raspiblitz_wallet(settings)
+    core_wallets = list(wallet_files(wallet_dir / LEGACY_WALLET))
     if local_wallet() == LEGACY_WALLET and not core_wallets:
-        raise ValueError("The configured wallet.dat is missing from the RaspiBlitz data drive")
+        raise ValueError("The configured wallet.dat is missing from the RaspiBlitz wallet directory")
     sources = [
         CORE_CONF,
         JM_CONF,
         *wallet_files(JM_CONF.parent / "wallets"),
         *core_wallets,
     ]
-    files = {source.relative_to(DATA): source for source in sources}
+    files = {}
+    for source in sources:
+        root, relative = wallet_source(source)
+        if root == CORE_STORAGE:
+            relative = Path("app-storage/bitcoin") / relative
+        files[relative] = source
     with backup_directory() as destination:
         for previous in sorted(destination.glob("20*T*Z-*"), reverse=True):
             if previous.is_symlink() or not previous.is_dir():

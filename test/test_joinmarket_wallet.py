@@ -21,13 +21,15 @@ class WalletMigrationTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.data = Path(directory.name)
+        self.data = Path(directory.name) / "app-data"
+        self.storage = Path(directory.name) / "app-storage/bitcoin"
         self.core = self.data / "bitcoin/bitcoin.conf"
-        self.core.parent.mkdir()
-        self.core.write_text("main.wallet=wallet.dat\n")
+        self.core.parent.mkdir(parents=True)
         self.legacy = self.data / "bitcoin/wallets/wallet.dat/wallet.dat"
         self.legacy.parent.mkdir(parents=True)
         self.legacy.write_bytes(b"old-core-wallet")
+        self.main_walletdir = f"main.walletdir={self.legacy.parent.parent}\n"
+        self.core.write_text(self.main_walletdir + "main.wallet=wallet.dat\n")
         self.config = self.data / ".joinmarket/joinmarket.cfg"
         self.config.parent.mkdir()
         self.config.write_text("[BLOCKCHAIN]\nrpc_host = localhost\nrpc_wallet_file = wallet.dat\n")
@@ -35,7 +37,9 @@ class WalletMigrationTests(unittest.TestCase):
         self.wallets.mkdir()
         for name in ("first.jmdat", "second.jmdat"):
             (self.wallets / name).write_bytes(name.encode())
-        patcher = patch.multiple(migration, DATA=self.data, CORE_CONF=self.core, JM_CONF=self.config)
+        patcher = patch.multiple(
+            migration, DATA=self.data, CORE_STORAGE=self.storage, CORE_CONF=self.core, JM_CONF=self.config,
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
         self.backups = self.data / "backup/joinmarket"
@@ -83,9 +87,168 @@ class WalletMigrationTests(unittest.TestCase):
             migration.backup("32.1")
         self.assertFalse(self.backups.exists())
 
+    def test_core_chain_selects_all_networks(self):
+        cases = [
+            ({"chain": "main"}, {"network": "mainnet"}, "main"),
+            ({"testnet": "1"}, {"network": "testnet"}, "test"),
+            ({"signet": "1"}, {"network": "signet"}, "signet"),
+            ({"regtest": "1"}, {"network": "regtest"}, "regtest"),
+            ({}, {"network": "signet"}, "signet"),
+            ({"testnet": "0"}, {"network": "testnet"}, "test"),
+        ]
+        for options, settings, expected in cases:
+            with self.subTest(options=options, settings=settings):
+                self.assertEqual(migration.core_chain(options, settings), expected)
+
+    @unittest.skipUnless(os.geteuid() == 0, "requires the production admin-only backup permissions")
+    def test_testnet_backup_uses_dotted_port_and_walletdir(self):
+        testnet = self.data / "bitcoin/testnet3/wallets"
+        wallet = self.create_core_wallet(testnet, b"legacy-testnet")
+        self.core.write_text(
+            f"testnet=1\nmain.rpcport=8332\nmain.walletdir={self.legacy.parent.parent}\n"
+            f"test.rpcport=19332\ntest.walletdir={testnet}\n"
+        )
+        self.configure_network("testnet", "19332")
+
+        with redirect_stdout(io.StringIO()):
+            migration.backup("32.1")
+
+        self.assert_network_backup(wallet, wallet.relative_to(self.data))
+
+    @unittest.skipUnless(os.geteuid() == 0, "requires the production admin-only backup permissions")
+    def test_primary_testnet_uses_the_loopback_rpcbind_port(self):
+        wallet = self.create_core_wallet(self.storage / "testnet3/wallets", b"primary-testnet")
+        self.core.write_text(
+            "testnet=1\nrpcallowip=127.0.0.1\ntest.rpcport=18332\ntest.rpcbind=127.0.0.1:8332\n"
+        )
+        self.configure_network("testnet", "8332")
+        with redirect_stdout(io.StringIO()):
+            migration.backup("32.1")
+        self.assert_network_backup(wallet, Path("app-storage/bitcoin") / wallet.relative_to(self.storage))
+
+        self.configure_network("testnet", "18332")
+        with self.assertRaisesRegex(ValueError, "on its own Core instance"):
+            migration.backup("32.1")
+
+    def test_loopback_bind_ports_follow_the_joinmarket_address(self):
+        bindings = ["127.0.0.1:8332", "[::1]:19332", "::", "192.0.2.1:29332"]
+        self.assertEqual(list(migration.loopback_ports(bindings, 18332, "127.0.0.1")), [8332])
+        self.assertEqual(list(migration.loopback_ports(bindings, 18332, "::1")), [19332, 18332])
+        self.assertEqual(list(migration.loopback_ports(bindings, 18332, "localhost")), [8332, 19332, 18332])
+
+    @unittest.skipUnless(os.geteuid() == 0, "requires the production admin-only backup permissions")
+    def test_signet_backup_uses_parallel_service_section(self):
+        signet = self.storage / "signet/wallets"
+        wallet = self.create_core_wallet(signet, b"legacy-signet")
+        self.core.write_text(f"rpcport=8332\n[signet]\nrpcport=39332\nwalletdir={signet}\n")
+        self.configure_network("signet", "39332")
+
+        with redirect_stdout(io.StringIO()), patch.object(migration.subprocess, "run") as service:
+            service.return_value.returncode = 0
+            migration.backup("32.1", stop_services=True)
+
+        self.assert_network_backup(wallet, Path("app-storage/bitcoin") / wallet.relative_to(self.storage))
+        stopped = [call.args[0][2] for call in service.call_args_list if call.args[0][1] == "stop"]
+        self.assertIn("sbitcoind.service", stopped)
+
+    @unittest.skipUnless(os.geteuid() == 0, "requires the production admin-only backup permissions")
+    def test_parallel_networks_use_native_wallet_paths_and_default_ports(self):
+        self.core.write_text("rpcport=8332\nmain.wallet=wallet.dat\n")
+        for network, subdirectory in (("testnet", "testnet3"), ("signet", "signet")):
+            with self.subTest(network=network):
+                storage = self.storage / subdirectory
+                # Core uses the chain directory for older data without wallets/.
+                wallet = self.create_core_wallet(storage, network.encode())
+                self.configure_network(network)
+                with redirect_stdout(io.StringIO()):
+                    migration.backup("32.1")
+                expected = Path("app-storage/bitcoin") / wallet.relative_to(self.storage)
+                copies = [folder / expected for folder in self.backups.iterdir() if (folder / expected).is_file()]
+                backup, = copies
+                self.assertEqual(backup.read_bytes(), wallet.read_bytes())
+
+    def create_core_wallet(self, directory, data):
+        wallet = directory / "wallet.dat/wallet.dat"
+        wallet.parent.mkdir(parents=True)
+        wallet.write_bytes(data)
+        return wallet
+
+    def configure_network(self, network, port=""):
+        self.config.write_text(
+            f"[BLOCKCHAIN]\nnetwork = {network}\nrpc_host = localhost\n"
+            f"rpc_port = {port}\nrpc_wallet_file = wallet.dat\n"
+        )
+
+    def assert_network_backup(self, wallet, relative):
+        backup, = self.backups.iterdir()
+        self.assertEqual((backup / relative).read_bytes(), wallet.read_bytes())
+        self.assertEqual((backup / self.config.relative_to(self.data)).read_bytes(), self.config.read_bytes())
+        self.assertFalse((backup / self.legacy.relative_to(self.data)).exists())
+
     def test_missing_legacy_core_wallet_prevents_migration(self):
         self.legacy.unlink()
         with self.assertRaisesRegex(ValueError, "wallet.dat is missing"):
+            migration.backup("32.1")
+        self.assertFalse(self.backups.exists())
+
+    def test_mainnet_does_not_back_up_a_wallet_outside_the_active_directory(self):
+        self.core.write_text("main.wallet=wallet.dat\n")
+        self.create_core_wallet(self.storage, b"stale-wallet-outside-wallets-directory")
+        (self.storage / "wallets").mkdir()
+        with self.assertRaisesRegex(ValueError, "wallet.dat is missing"):
+            migration.backup("32.1")
+        self.assertFalse(self.backups.exists())
+
+    @unittest.skipUnless(os.geteuid() == 0, "requires the production admin-only backup permissions")
+    def test_regtest_uses_the_configured_wallet_directory_with_network_sections(self):
+        regtest = self.data / "bitcoin/regtest/wallets"
+        wallet = self.create_core_wallet(regtest, b"legacy-regtest")
+        self.core.write_text(
+            f"chain=regtest\n{self.main_walletdir}\n[regtest]\nwalletdir={regtest}\n"
+            "[signet]\nrpcport=38332\n"
+        )
+        self.configure_network("regtest")
+        with redirect_stdout(io.StringIO()):
+            migration.backup("32.1")
+        self.assert_network_backup(wallet, wallet.relative_to(self.data))
+
+    @unittest.skipUnless(os.geteuid() == 0, "requires the production admin-only backup permissions")
+    def test_storage_mount_link_is_supported(self):
+        mount = self.storage.parent.with_name("storage-volume")
+        mount.mkdir()
+        self.storage.parent.symlink_to(mount, target_is_directory=True)
+        wallet = self.create_core_wallet(self.storage / "signet/wallets", b"legacy-signet")
+        self.configure_network("signet")
+        with redirect_stdout(io.StringIO()):
+            migration.backup("32.1")
+        self.assert_network_backup(wallet, Path("app-storage/bitcoin") / wallet.relative_to(self.storage))
+
+    def test_symlink_in_storage_below_the_mount_is_rejected(self):
+        outside = self.storage.parent.with_name("outside-storage")
+        self.create_core_wallet(outside / "signet/wallets", b"legacy-signet")
+        self.storage.parent.mkdir()
+        self.storage.symlink_to(outside, target_is_directory=True)
+        self.configure_network("signet")
+        with self.assertRaises(OSError):
+            migration.backup("32.1")
+        self.assertFalse(self.backups.exists())
+
+    def test_stale_wallet_does_not_satisfy_backup_when_core_includes_another_config(self):
+        self.create_core_wallet(self.storage / "signet/wallets", b"stale-signet")
+        self.core.write_text("includeconf=separate.conf\n")
+        (self.core.parent / "separate.conf").write_text(
+            f"[signet]\nwalletdir={self.data / 'bitcoin/signet'}\n"
+        )
+        self.configure_network("signet")
+        with self.assertRaisesRegex(ValueError, "when Bitcoin Core uses includeconf"):
+            migration.backup("32.1")
+        self.assertFalse(self.backups.exists())
+
+    def test_walletdir_link_below_app_data_is_rejected(self):
+        alias = self.core.parent / "storage-alias"
+        alias.symlink_to(self.legacy.parent.parent, target_is_directory=True)
+        self.core.write_text(f"main.walletdir={alias}\n")
+        with self.assertRaisesRegex(ValueError, "custom Core wallet directory"):
             migration.backup("32.1")
         self.assertFalse(self.backups.exists())
 
@@ -106,7 +269,7 @@ class WalletMigrationTests(unittest.TestCase):
     def test_explicit_backup_preserves_the_newest_pre_upgrade_core_config(self):
         with redirect_stdout(io.StringIO()):
             migration.backup("32.1")
-            self.core.write_text("main.wallet=wallet.dat\n# updated before next attempt\n")
+            self.core.write_text(self.main_walletdir + "main.wallet=wallet.dat\n# updated before next attempt\n")
             (self.wallets / "second.jmdat").unlink()
             migration.backup("32.1")
         copies = list(self.backups.iterdir())
@@ -119,7 +282,7 @@ class WalletMigrationTests(unittest.TestCase):
         old_config = self.core.read_bytes()
         with redirect_stdout(io.StringIO()) as log:
             migration.backup("32.1")
-            self.core.write_text("# Core no longer autoloads the old wallet\n")
+            self.core.write_text(self.main_walletdir + "# Core settings changed during startup\n")
             migration.backup_legacy_wallet(core_already_started=True)
         backup, = self.backups.iterdir()
         self.assertIn(str(backup), log.getvalue())
