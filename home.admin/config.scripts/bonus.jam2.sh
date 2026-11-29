@@ -210,7 +210,7 @@ as_jmng_user() {
 reset_build_user_state() {
   id -u "${BUILD_USER}" >/dev/null 2>&1 || return 0
   stop_build_user_processes || return 1
-  find /tmp /var/tmp /dev/shm /run/lock -xdev -user "${BUILD_USER}" -delete 2>/dev/null
+  find /tmp /var/tmp /dev/shm /run/lock /var/cache/raspiblitz -xdev -user "${BUILD_USER}" -delete 2>/dev/null
   if [ -L "${BUILD_HOME}" ]; then
     return 1
   fi
@@ -1231,6 +1231,8 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
     activate_link "${WEBUI_LINK}" "${BUILT_WEBUI}" || fail "Could not activate the UI."
   fi
 
+  # nothing the build user left behind may meet the root activation steps below
+  reset_build_user_state || fail "Could not reset the ${BUILD_USER} build user."
   echo "# *** ACTIVATING JAM2 ***"
   refresh_basic_auth || fail "Could not set up basic auth."
   # nginx first: a rejected config must not leave enabled services behind.
@@ -1304,6 +1306,7 @@ if [ "$1" = "update" ]; then
       previous_backend=$(readlink "${BACKEND_LINK}" 2>/dev/null)
       previous_release=$(cat "${META_DIR}/backend.release" 2>/dev/null)
       build_backend "${JMNG_COMMIT}" || fail "Backend build failed, the active backend is unchanged."
+      reset_build_user_state || fail "Could not reset the ${BUILD_USER} build user."
       activate_link "${BACKEND_LINK}" "${BUILT_BACKEND}" || fail "Could not activate the backend."
       # Units may change with the integration, rewrite them before restart.
       if ! write_metadata "${JMNG_VERSION}" "${JMNG_COMMIT}" || ! install_units; then

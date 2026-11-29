@@ -737,3 +737,9 @@ run_install_nginx() {
   grep -q -x 'HiddenServicePort 80 127.0.0.1:7512' "${torrc}"
   [ "$(grep -c -x '# Hidden Service for jam' "${torrc}")" -eq 1 ]
 }
+
+@test "on and update reset the build user before the root activation steps" {
+  script_section "ON / INSTALL" | awk '/reset_build_user_state \|\|/ { r = NR } /ACTIVATING JAM2/ { a = NR } /tor.onion-service.sh/ { t = NR } END { exit !(r && a && t && r < a && a < t) }'
+  script_section "UPDATE" | awk '/build_backend "\$\{JMNG_COMMIT\}"/ { b = NR } /reset_build_user_state \|\|/ { r = NR } /activate_link "\$\{BACKEND_LINK\}" "\$\{BUILT_BACKEND\}"/ { a = NR } END { exit !(b && r && a && b < r && r < a) }'
+  script_function reset_build_user_state | grep -q '/var/cache/raspiblitz'
+}
