@@ -26,7 +26,7 @@ if [ "$1" == "off" ]; then
   fi
 
   # remove service paragraph
-  sudo sed -i "/# Hidden Service for ${service}/,/^\s*$/{d}" "${torrc_services}"
+  sudo sed -i "/^# Hidden Service for ${service}$/,/^\s*$/{d}" "${torrc_services}"
 
   # remove double empty lines
   _temp=$(mktemp -p /dev/shm/)
@@ -79,7 +79,7 @@ fi
 if [ "${runBehindTor}" = "on" ]; then
 
   # delete any old entry for that servive
-  sudo sed -i "/# Hidden Service for ${service}/,/^\s*$/{d}" "${torrc_services}"
+  sudo sed -i "/^# Hidden Service for ${service}$/,/^\s*$/{d}" "${torrc_services}"
 
   # make new entry for that service
   echo "

@@ -625,12 +625,13 @@ build_backend() {
     echo "# FAIL: jmwalletd is missing from the backend venv."
     return 1
   fi
-  # Smoke test as the service user against the sealed code.
-  if ! as_jmng_user env PYTHONDONTWRITEBYTECODE=1 "${target}/bin/python" -I -c \
+  # Smoke test of the sealed code as the build user: importing runs package code, which must not reach the wallets.
+  if ! as_build_user env PYTHONDONTWRITEBYTECODE=1 "${target}/bin/python" -I -c \
     'import jmwalletd.app, orderbook_watcher.main' >/dev/null; then
     echo "# FAIL: The backend does not import."
     return 1
   fi
+  stop_build_user_processes || return 1
   BUILT_BACKEND="${target}"
 }
 
@@ -943,7 +944,7 @@ install_units() {
     && systemctl enable "${OBWATCH_SERVICE}" "${API_SERVICE}"
 }
 
-# Restarts both services and waits until they answer, since systemd reports a start before the app is up.
+# Restarts both services and waits until both answer 200 (session without a token, health), since systemd reports a start early.
 restart_services() {
   local deadline api obwatch
   systemctl restart "${OBWATCH_SERVICE}" "${API_SERVICE}" || return 1
@@ -954,7 +955,7 @@ restart_services() {
         "https://127.0.0.1:${API_PORT}/api/v1/session")
       obwatch=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 5 \
         "http://127.0.0.1:${OBWATCH_PORT}/health")
-      if [ "${api:-000}" != "000" ] && [ "${obwatch:-000}" != "000" ]; then
+      if [ "${api}" = "200" ] && [ "${obwatch}" = "200" ]; then
         return 0
       fi
     fi
@@ -978,6 +979,21 @@ rollback_backend() {
   activate_link "${BACKEND_LINK}" "${previous}" || return 1
   write_metadata "${release%% *}" "${release#* }" || echo "# WARNING: Could not restore the backend metadata."
   restart_services
+}
+
+# Points the backend back to PREVIOUS after a failed activation step, without a restart, and prunes the new build.
+undo_backend_switch() {
+  local previous="$1" release="$2"
+  case "${previous}" in
+    "${INSTALL_ROOT}"/backend-*) ;;
+    *) return 1 ;;
+  esac
+  if [ ! -d "${previous}" ] || [ -L "${previous}" ]; then
+    return 1
+  fi
+  activate_link "${BACKEND_LINK}" "${previous}" || return 1
+  write_metadata "${release%% *}" "${release#* }" || return 1
+  prune_builds backend "${BACKEND_LINK}"
 }
 
 # Starts the services; on failure switches back to PREVIOUS (when set and different) and prunes the failed build.
@@ -1005,21 +1021,66 @@ remove_nginx_config() {
   done
 }
 
-install_nginx_config() {
-  local file
+# Copies the managed jam2 nginx files (and which sites are enabled) to BACKUP.
+backup_nginx_config() {
+  local backup="$1" file
+  mkdir -p "${backup}/snippets" "${backup}/sites-available" "${backup}/sites-enabled" || return 1
   for file in "${NGINX_SNIPPETS[@]}"; do
-    install -o root -g root -m 0644 "${NGINX_ASSETS}/snippets/${file}" "/etc/nginx/snippets/${file}" || return 1
+    if [ -f "/etc/nginx/snippets/${file}" ]; then
+      cp -p "/etc/nginx/snippets/${file}" "${backup}/snippets/" || return 1
+    fi
+  done
+  for file in "${NGINX_SITES[@]}"; do
+    if [ -f "/etc/nginx/sites-available/${file}" ]; then
+      cp -p "/etc/nginx/sites-available/${file}" "${backup}/sites-available/" || return 1
+    fi
+    if [ -L "/etc/nginx/sites-enabled/${file}" ]; then
+      touch "${backup}/sites-enabled/${file}" || return 1
+    fi
+  done
+}
+
+# Replaces the managed jam2 nginx files with the state saved by backup_nginx_config (none on a fresh install).
+restore_nginx_config() {
+  local backup="$1" file
+  remove_nginx_config
+  for file in "${NGINX_SNIPPETS[@]}"; do
+    if [ -f "${backup}/snippets/${file}" ]; then
+      cp -p "${backup}/snippets/${file}" "/etc/nginx/snippets/${file}"
+    fi
+  done
+  for file in "${NGINX_SITES[@]}"; do
+    if [ -f "${backup}/sites-available/${file}" ]; then
+      cp -p "${backup}/sites-available/${file}" "/etc/nginx/sites-available/${file}"
+    fi
+    if [ -e "${backup}/sites-enabled/${file}" ]; then
+      ln -sfn "/etc/nginx/sites-available/${file}" "/etc/nginx/sites-enabled/${file}"
+    fi
+  done
+}
+
+install_nginx_config() {
+  local file backup
+  backup=$(mktemp -d) || return 1
+  if ! backup_nginx_config "${backup}"; then
+    rm -rf "${backup}"
+    return 1
+  fi
+  for file in "${NGINX_SNIPPETS[@]}"; do
+    install -o root -g root -m 0644 "${NGINX_ASSETS}/snippets/${file}" "/etc/nginx/snippets/${file}" || break
   done
   for file in "${NGINX_SITES[@]}"; do
     install -o root -g root -m 0644 "${NGINX_ASSETS}/sites-available/${file}" "/etc/nginx/sites-available/${file}" \
-      && ln -sfn "/etc/nginx/sites-available/${file}" "/etc/nginx/sites-enabled/${file}" || return 1
+      && ln -sfn "/etc/nginx/sites-available/${file}" "/etc/nginx/sites-enabled/${file}" || break
   done
   if ! nginx -t; then
-    echo "# FAIL: nginx rejected the jam2 config, rolling back."
-    remove_nginx_config
+    echo "# FAIL: nginx rejected the jam2 config, restoring the previous one."
+    restore_nginx_config "${backup}"
+    rm -rf "${backup}"
     nginx -t && systemctl reload nginx
     return 1
   fi
+  rm -rf "${backup}"
   systemctl reload nginx
 }
 
@@ -1151,7 +1212,13 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
     build_backend "${JMNG_COMMIT}" || fail "Backend build failed."
     activate_link "${BACKEND_LINK}" "${BUILT_BACKEND}" || fail "Could not activate the backend."
   fi
-  write_metadata "${JMNG_VERSION}" "${JMNG_COMMIT}" || fail "Could not write metadata."
+  if ! write_metadata "${JMNG_VERSION}" "${JMNG_COMMIT}"; then
+    if [ -n "${previous_backend}" ] && [ "${previous_backend}" != "$(readlink "${BACKEND_LINK}")" ]; then
+      undo_backend_switch "${previous_backend}" "${previous_release}" \
+        || echo "# WARNING: Could not switch back to the previous backend."
+    fi
+    fail "Could not write metadata."
+  fi
 
   if [ -n "$(active_webui_version)" ] && [ -f "${WEBUI_LINK}/index.html" ]; then
     echo "# UI $(active_webui_version) already installed."
@@ -1234,9 +1301,13 @@ if [ "$1" = "update" ]; then
       previous_release=$(cat "${META_DIR}/backend.release" 2>/dev/null)
       build_backend "${JMNG_COMMIT}" || fail "Backend build failed, the active backend is unchanged."
       activate_link "${BACKEND_LINK}" "${BUILT_BACKEND}" || fail "Could not activate the backend."
-      write_metadata "${JMNG_VERSION}" "${JMNG_COMMIT}" || fail "Could not write metadata."
       # Units may change with the integration, rewrite them before restart.
-      install_units || fail "Could not install the jam2 services."
+      if ! write_metadata "${JMNG_VERSION}" "${JMNG_COMMIT}" || ! install_units; then
+        # otherwise a retry would find the new build active and skip its start check
+        undo_backend_switch "${previous_backend}" "${previous_release}" \
+          || echo "# WARNING: Could not switch back to the previous backend."
+        fail "Could not activate the new backend."
+      fi
       echo "# Restarting jam2 services on the new backend ..."
       if [ "${state}" != "ready" ]; then
         systemctl try-restart "${OBWATCH_SERVICE}" "${API_SERVICE}"

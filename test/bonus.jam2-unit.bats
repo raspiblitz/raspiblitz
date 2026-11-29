@@ -244,6 +244,7 @@ $(script_function restart_services)
 $(script_function rollback_backend)
 $(script_function prune_builds)
 $(script_function start_or_roll_back)
+$(script_function undo_backend_switch)
 API_SERVICE=jam2-api OBWATCH_SERVICE=jam2-obwatch API_PORT=28185 OBWATCH_PORT=62611
 INSTALL_ROOT="${BATS_TEST_TMPDIR}/opt" META_DIR="${BATS_TEST_TMPDIR}/opt/meta"
 BACKEND_LINK="${BATS_TEST_TMPDIR}/opt/backend" START_TIMEOUT=2
@@ -262,6 +263,10 @@ EOF
   grep -q 'journalctl -u jam2-api' <<<"${output}"
   run bash -c "$(load_start_helpers)
     curl() { case \"\$*\" in *:62611/*) printf 000 ;; *) printf 200 ;; esac; }
+    restart_services"
+  [ "${status}" -eq 1 ]
+  run bash -c "$(load_start_helpers)
+    curl() { case \"\$*\" in *:28185/*) printf 500 ;; *) printf 200 ;; esac; }
     restart_services"
   [ "${status}" -eq 1 ]
   run bash -c "$(load_start_helpers)
@@ -596,4 +601,90 @@ run_verify() {
     reset_build_user_state"
   [ "${status}" -eq 1 ]
   [ -e "${BATS_TEST_TMPDIR}/elsewhere/keep" ]
+}
+
+@test "undo_backend_switch restores the previous build without a restart" {
+  make_backends
+  local calls="${BATS_TEST_TMPDIR}/systemctl.calls"
+  : > "${calls}"
+  run bash -c "$(load_start_helpers)
+    systemctl() { echo \"\$*\" >> '${calls}'; return 0; }
+    undo_backend_switch '${OLD}' '${OLD_RELEASE}'"
+  [ "${status}" -eq 0 ]
+  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${OLD}" ]
+  [ "$(cat "${BATS_TEST_TMPDIR}/opt/meta/backend.release")" = "${OLD_RELEASE}" ]
+  [ ! -e "${NEW}" ]
+  [ ! -s "${calls}" ]
+  run bash -c "$(load_start_helpers)
+    undo_backend_switch '' ''"
+  [ "${status}" -eq 1 ]
+}
+
+@test "a failed activation step switches the backend back before failing" {
+  local on update
+  on=$(script_section "ON / INSTALL")
+  update=$(script_section "UPDATE")
+  grep -A3 -x '  if ! write_metadata "${JMNG_VERSION}" "${JMNG_COMMIT}"; then' <<<"${on}" | grep -q 'undo_backend_switch "${previous_backend}" "${previous_release}"'
+  grep -A3 -x '      if ! write_metadata "${JMNG_VERSION}" "${JMNG_COMMIT}" || ! install_units; then' <<<"${update}" | grep -q 'undo_backend_switch "${previous_backend}" "${previous_release}"'
+}
+
+@test "the backend import check runs as the build user, not the wallet user" {
+  local fn
+  fn=$(script_function build_backend)
+  grep -q 'as_build_user env PYTHONDONTWRITEBYTECODE=1 "${target}/bin/python" -I -c' <<<"${fn}"
+  [ -z "$(grep 'as_jmng_user' <<<"${fn}")" ]
+}
+
+# Prints the nginx backup, restore and remove helpers with /etc/nginx moved to the test directory.
+nginx_helpers() {
+  {
+    script_function remove_nginx_config
+    script_function backup_nginx_config
+    script_function restore_nginx_config
+  } | sed "s#/etc/nginx#${BATS_TEST_TMPDIR}/nginx#g"
+  echo "NGINX_SITES=(jam2_ssl.conf jam2_tor.conf jam2_tor_ssl.conf)"
+  echo "NGINX_SNIPPETS=(jam2-locations.conf jam2-security-headers.conf)"
+}
+
+@test "a rejected nginx config brings back the previous jam2 config" {
+  local n="${BATS_TEST_TMPDIR}/nginx" backup="${BATS_TEST_TMPDIR}/backup"
+  mkdir -p "${n}/snippets" "${n}/sites-available" "${n}/sites-enabled"
+  echo old > "${n}/sites-available/jam2_ssl.conf"
+  echo old > "${n}/snippets/jam2-locations.conf"
+  ln -s "${n}/sites-available/jam2_ssl.conf" "${n}/sites-enabled/jam2_ssl.conf"
+  run bash -c "$(nginx_helpers); backup_nginx_config '${backup}'"
+  [ "${status}" -eq 0 ]
+  # the new install writes every file and enables every site
+  for f in jam2_ssl.conf jam2_tor.conf jam2_tor_ssl.conf; do
+    echo new > "${n}/sites-available/${f}"
+    ln -sfn "${n}/sites-available/${f}" "${n}/sites-enabled/${f}"
+  done
+  echo new > "${n}/snippets/jam2-locations.conf"
+  run bash -c "$(nginx_helpers); restore_nginx_config '${backup}'"
+  [ "$(cat "${n}/sites-available/jam2_ssl.conf")" = old ]
+  [ "$(cat "${n}/snippets/jam2-locations.conf")" = old ]
+  [ -L "${n}/sites-enabled/jam2_ssl.conf" ]
+  [ ! -e "${n}/sites-available/jam2_tor.conf" ]
+  [ ! -e "${n}/sites-enabled/jam2_tor.conf" ]
+  [ "$(script_function install_nginx_config | grep -c 'restore_nginx_config "${backup}"')" -eq 1 ]
+}
+
+@test "removing the legacy Jam onion service keeps the jam2 one" {
+  local helper="${BATS_TEST_DIRNAME}/../home.admin/config.scripts/tor.onion-service.sh"
+  local torrc="${BATS_TEST_TMPDIR}/services" stubs="${BATS_TEST_TMPDIR}/bin"
+  mkdir -p "${stubs}"
+  printf '#!/bin/bash\n"$@"\n' > "${stubs}/sudo"
+  printf '#!/bin/bash\nexit 0\n' > "${stubs}/systemctl"
+  printf '#!/bin/bash\nexit 0\n' > "${stubs}/sleep"
+  printf '#!/bin/bash\nexit 0\n' > "${stubs}/chown"
+  chmod +x "${stubs}"/*
+  printf '\n# Hidden Service for jam\nHiddenServiceDir /x/jam\nHiddenServicePort 80 127.0.0.1:7502\n\n# Hidden Service for jam2\nHiddenServiceDir /x/jam2\nHiddenServicePort 80 127.0.0.1:7512\n\n' > "${torrc}"
+  sed -e "s#^torrc_services=.*#torrc_services=\"${torrc}\"#" -e "s#/var/cache/raspiblitz/tmp#${BATS_TEST_TMPDIR}/cache#g" \
+    "${helper}" > "${BATS_TEST_TMPDIR}/onion.sh"
+  run env PATH="${stubs}:${PATH}" bash "${BATS_TEST_TMPDIR}/onion.sh" off jam
+  [ "${status}" -eq 0 ]
+  grep -q -x '# Hidden Service for jam2' "${torrc}"
+  grep -q -x 'HiddenServicePort 80 127.0.0.1:7512' "${torrc}"
+  [ -z "$(grep -x '# Hidden Service for jam' "${torrc}")" ]
+  [ -z "$(grep '127.0.0.1:7502' "${torrc}")" ]
 }
