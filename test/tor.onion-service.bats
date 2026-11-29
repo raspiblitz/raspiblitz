@@ -3,7 +3,8 @@
 # Runs tor.onion-service.sh against a test Tor dir with sudo, chown, systemctl and sleep stubbed.
 
 setup() {
-  T="${BATS_TEST_TMPDIR}"
+  # BATS_TEST_TMPDIR needs bats >= 1.4; ubuntu-22.04 ships 1.2
+  T=$(mktemp -d)
   mkdir -p "${T}/bin" "${T}/tor/torrc.d" "${T}/tor/svc" "${T}/cache/tmp"
   printf '#!/bin/bash\n"$@"\n' > "${T}/bin/sudo"
   printf '#!/bin/bash\necho "$@" >> "%s/chown.log"\n' "${T}" > "${T}/bin/chown"
@@ -15,6 +16,10 @@ setup() {
   chmod 600 "${T}/tor/torrc.d/services"
   sed -e "s#/mnt/hdd/app-data/tor#${T}/tor#g" -e "s#/var/cache/raspiblitz#${T}/cache#g" \
     "${BATS_TEST_DIRNAME}/../home.admin/config.scripts/tor.onion-service.sh" > "${T}/onion.sh"
+}
+
+teardown() {
+  rm -rf "${T}"
 }
 
 onion() {
