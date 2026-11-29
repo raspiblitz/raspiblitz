@@ -1,0 +1,35 @@
+name: Test bats tor.onion-service
+
+concurrency:
+  group: test-bats-tor-${{ github.head_ref }}
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["dev"]
+    paths:
+      - "home.admin/config.scripts/tor.onion-service.sh"
+      - "test/tor.onion-service.bats"
+  pull_request:
+    branches: ["*"]
+    paths:
+      - "home.admin/config.scripts/tor.onion-service.sh"
+      - "test/tor.onion-service.bats"
+
+jobs:
+  run-bats-tests-tor-onion-service:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install bats
+        run: |
+          sudo apt update &>/dev/null
+          sudo apt install -y bats
+
+      - name: Run the tor.onion-service.sh tests
+        run: |
+          cd test
+          bats ./tor.onion-service.bats
