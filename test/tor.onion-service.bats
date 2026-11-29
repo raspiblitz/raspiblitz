@@ -117,3 +117,17 @@ onion() {
   [ "$(stat -c %a "${T}/tor/torrc.d/services")" = 644 ]
   [[ "${output}" != *"could not tidy"* ]]
 }
+
+@test "concurrent runs use separate staging files and keep each other's" {
+  # a pending staging file of another run must survive this run, failed or not
+  echo other > "${T}/tor/torrc.d/.services.other"
+  printf '#!/bin/bash\necho partial > "${@: -1}"\nexit 1\n' > "${T}/bin/install"
+  chmod +x "${T}/bin/install"
+  onion off svc
+  [ "$(cat "${T}/tor/torrc.d/.services.other")" = other ]
+  [ "$(stat -c %a "${T}/tor/torrc.d/services")" = 600 ]
+  rm "${T}/bin/install"
+  onion off other
+  [ "$(cat "${T}/tor/torrc.d/.services.other")" = other ]
+  [ "$(ls -A "${T}/tor/torrc.d" | sort | tr '\n' ' ')" = ".services.other services " ]
+}

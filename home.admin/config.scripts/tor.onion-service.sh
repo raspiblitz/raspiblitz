@@ -18,8 +18,10 @@ torrc_services="${tor_conf_dir}/torrc.d/services"
 
 # Rewrites the services file without repeated empty lines: built in a root-private dir, copied next to it as a dotfile (tor skips those), then renamed over it.
 compact_torrc_services() {
-  local stage next="${tor_conf_dir}/torrc.d/.services.new"
+  local stage next
   stage=$(sudo mktemp -d) || return 1
+  # named after the unique staging dir so concurrent runs never share it
+  next="${tor_conf_dir}/torrc.d/.services.${stage##*/}"
   if sudo awk -v out="${stage}/services" 'BEGIN {printf "" > out} NF > 0 {blank=0} NF == 0 {blank++} blank < 2 {print > out}' "${torrc_services}" &&
     sudo install -T -o bitcoin -g bitcoin -m 644 "${stage}/services" "${next}" &&
     sudo mv -T -f "${next}" "${torrc_services}"; then
