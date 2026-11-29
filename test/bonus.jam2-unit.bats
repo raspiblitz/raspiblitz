@@ -618,6 +618,13 @@ run_verify() {
   run bash -c "$(load_start_helpers)
     undo_backend_switch '' ''"
   [ "${status}" -eq 1 ]
+  # an existing directory outside the install root is refused
+  mkdir -p "${BATS_TEST_TMPDIR}/elsewhere"
+  ln -sfn "${NEW}" "${BATS_TEST_TMPDIR}/opt/backend" 2>/dev/null || true
+  run bash -c "$(load_start_helpers)
+    undo_backend_switch '${BATS_TEST_TMPDIR}/elsewhere' '${OLD_RELEASE}'"
+  [ "${status}" -eq 1 ]
+  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" != "${BATS_TEST_TMPDIR}/elsewhere" ]
 }
 
 @test "a failed activation step switches the backend back before failing" {
