@@ -21,6 +21,11 @@ on:
       - "test/bonus.joinmarket-ng.bats"
       - "test/bonus.joinmarket-ng-unit.bats"
       - "test/commands.joinmarket-ng.bats"
+      - "home.admin/config.scripts/bonus.jam2.sh"
+      - "home.admin/config.scripts/jam2-trusted-keys.asc"
+      - "home.admin/assets/nginx/snippets/jam2-*.conf"
+      - "home.admin/assets/nginx/sites-available/jam2_*.conf"
+      - "test/bonus.jam2-unit.bats"
   pull_request:
     branches: ["*"]
     paths:
@@ -36,6 +41,11 @@ on:
       - "test/bonus.joinmarket-ng.bats"
       - "test/bonus.joinmarket-ng-unit.bats"
       - "test/commands.joinmarket-ng.bats"
+      - "home.admin/config.scripts/bonus.jam2.sh"
+      - "home.admin/config.scripts/jam2-trusted-keys.asc"
+      - "home.admin/assets/nginx/snippets/jam2-*.conf"
+      - "home.admin/assets/nginx/sites-available/jam2_*.conf"
+      - "test/bonus.jam2-unit.bats"
 
 jobs:
   run-bats-tests-postgresql:
@@ -77,3 +87,35 @@ jobs:
           bats ./commands.joinmarket-ng.bats
           bats ./bonus.joinmarket-ng-unit.bats
           sudo bats ./bonus.joinmarket-ng.bats
+
+  run-bats-tests-jam2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install bats and nginx
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bats nginx
+
+      - name: Run jam2 unit tests
+        run: |
+          cd test
+          bats ./bonus.jam2-unit.bats
+
+      - name: Validate the jam2 nginx config
+        run: |
+          sudo install -m 0644 home.admin/assets/nginx/snippets/*.conf /etc/nginx/snippets/
+          for site in jam2_ssl.conf jam2_tor.conf jam2_tor_ssl.conf; do
+            sudo install -m 0644 "home.admin/assets/nginx/sites-available/${site}" /etc/nginx/sites-available/
+            sudo ln -sf "/etc/nginx/sites-available/${site}" /etc/nginx/sites-enabled/
+          done
+          sudo mkdir -p /mnt/hdd/app-data/nginx
+          for name in tls tor_tls; do
+            sudo openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=jam2-ci \
+              -keyout "/mnt/hdd/app-data/nginx/${name}.key" -out "/mnt/hdd/app-data/nginx/${name}.cert"
+          done
+          sudo openssl dhparam -dsaparam -out /etc/ssl/certs/dhparam.pem 2048
+          sudo nginx -t

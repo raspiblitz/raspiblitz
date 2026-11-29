@@ -18,6 +18,7 @@ if [ ${#lndmanage} -eq 0 ]; then lndmanage="off"; fi
 if [ ${#joinmarket} -eq 0 ]; then joinmarket="off"; fi
 if [ ${#joinmarketNG} -eq 0 ]; then joinmarketNG="off"; fi
 if [ ${#jam} -eq 0 ]; then jam="off"; fi
+if [ ${#jam2} -eq 0 ]; then jam2="off"; fi
 if [ ${#LNBits} -eq 0 ]; then LNBits="off"; fi
 if [ ${#mempoolExplorer} -eq 0 ]; then mempoolExplorer="off"; fi
 if [ ${#bos} -eq 0 ]; then bos="off"; fi
@@ -53,6 +54,7 @@ if [ "${network}" == "bitcoin" ]; then
   OPTIONS+=(ja 'BTC JoinMarket+JoininBox menu' ${joinmarket})
   OPTIONS+=(za 'BTC Jam (JoinMarket WebUI)' ${jam})
   OPTIONS+=(jn 'BTC JoinMarket-NG (Next Gen)' ${joinmarketNG})
+  OPTIONS+=(j2 'BTC jam2 (Jam v2 on JoinMarket-NG)' ${jam2})
   OPTIONS+=(wa 'BTC Download Bitcoin Whitepaper' ${whitepaper})
   OPTIONS+=(ls 'BTC Labelbase' ${labelbase})
   OPTIONS+=(pp 'BTC Publicpool (Solo Mining)' ${publicpool})  
@@ -635,6 +637,36 @@ Then try activating JoinMarket-NG again in SERVICES.\n
   fi
 else
   echo "JoinMarket-NG not changed."
+fi
+
+# jam2 process choice (Jam v2 on JoinMarket-NG)
+choice="off"; check=$(echo "${CHOICES}" | grep -c "j2")
+if [ ${check} -eq 1 ]; then choice="on"; fi
+# reload: switching JoinMarket-NG off above also switches jam2 off
+source /mnt/hdd/app-data/raspiblitz.conf
+if [ ${#jam2} -eq 0 ]; then jam2="off"; fi
+if [ "${jam2}" != "${choice}" ]; then
+  echo "jam2 setting changed .."
+  if [ "${choice}" = "on" ] && [ "${runBehindTor}" != "on" ]; then
+    whiptail --title " Use Tor with jam2" --msgbox "\
+jam2 needs Tor.\n
+Please activate TOR in SERVICES first.\n
+Then try activating jam2 again in SERVICES.\n
+" 13 42
+  else
+    anychange=1
+    sudo /home/admin/config.scripts/bonus.jam2.sh ${choice}
+    errorOnInstall=$?
+    if [ "${choice}" = "on" ]; then
+      if [ ${errorOnInstall} -eq 0 ]; then
+        sudo /home/admin/config.scripts/bonus.jam2.sh menu
+      else
+        whiptail --title 'FAIL' --msgbox "jam2 installation is cancelled\nTry again from the menu or install from the terminal with:\nsudo /home/admin/config.scripts/bonus.jam2.sh on" 9 65
+      fi
+    fi
+  fi
+else
+  echo "jam2 not changed."
 fi
 
 # Mempool process choice

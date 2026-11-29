@@ -620,6 +620,10 @@ if [ "${jam}" == "on" ]; then
   OPTIONS+=(JAM "Update Jam (JoinMarket WebUI)")
 fi
 
+if [ "${jam2}" == "on" ]; then
+  OPTIONS+=(JAM2 "Update jam2 (Jam v2 on JoinMarket-NG)")
+fi
+
 if [ "${runBehindTor}" == "on" ]; then
   OPTIONS+=(TOR "Update Tor from the Torproject repo")
 fi
@@ -687,5 +691,8 @@ case $CHOICE in
     ;;
   JAM)
     /home/admin/config.scripts/bonus.jam.sh update
+    ;;
+  JAM2)
+    sudo /home/admin/config.scripts/bonus.jam2.sh update
     ;;
 esac

@@ -435,6 +435,18 @@ elif [ "${abcd}" = "b" ]; then
     fi
   fi
 
+  # jam2 (Jam v2 on JoinMarket-NG)
+  if [ "${jam2}" == "on" ]; then
+    # renews the Password B web login and restarts the jam2 services, which
+    # read the RPC credentials refreshed above at start
+    echo "# renewing the jam2 web login and RPC access"
+    if ! sudo /home/admin/config.scripts/bonus.jam2.sh refresh-auth; then
+      echo "# FAIL - jam2 could not be reloaded with the new Password B"
+      echo "# recover with: sudo /home/admin/config.scripts/bonus.jam2.sh refresh-auth"
+      passwordBReloadFailed=1
+    fi
+  fi
+
   # ThunderHub
   if [ "${thunderhub}" == "on" ]; then
     echo "# changing the password for ThunderHub"

@@ -569,6 +569,15 @@ else
   echo "Provisioning JoinMarket-NG - keep default" >> ${logFile}
 fi
 
+# jam2 (Jam v2 on JoinMarket-NG)
+if [ "${jam2}" = "on" ]; then
+  echo "Provisioning jam2 - run config script" >> ${logFile}
+  /home/admin/_cache.sh set message "Setup jam2"
+  sudo /home/admin/config.scripts/bonus.jam2.sh on >> ${logFile} 2>&1
+else
+  echo "Provisioning jam2 - keep default" >> ${logFile}
+fi
+
 # Specter
 if [ "${specter}" = "on" ]; then
   echo "Provisioning Specter - run config script" >> ${logFile}

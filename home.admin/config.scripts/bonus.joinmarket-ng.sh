@@ -1471,6 +1471,18 @@ if [ "$1" = "update" ]; then
 
   cleanup_temporary_maker_environment
   echo "# ${APPID} updated to ${UPDATE_TAG} (commit: ${VERIFIED_COMMIT:-main})"
+
+  # jam2 runs its own sealed copy of the backend. Move it to the same signed
+  # release (it refuses unsigned 'main' installs and keeps its current one).
+  # shellcheck disable=SC2154  # Assigned by raspiblitz.conf.
+  if [ "${jam2}" = "on" ]; then
+    if [ "$(id -un)" = "${USER_JM}" ]; then
+      echo "# jam2: to follow this release, run as admin:"
+      echo "#   sudo /home/admin/config.scripts/bonus.jam2.sh update backend"
+    elif ! sudo /home/admin/config.scripts/bonus.jam2.sh update backend; then
+      echo "# WARNING: jam2 stays on its previous backend."
+    fi
+  fi
   exit 0
 fi
 
@@ -1479,6 +1491,17 @@ fi
 #########################
 
 if [ "$1" = "0" ] || [ "$1" = "off" ]; then
+
+  # jam2 runs its services as ${USER_JM} on this installation, so it has to
+  # go first. Its wallets are JoinMarket-NG wallets and stay in DATA_DIR.
+  # shellcheck disable=SC2154  # Assigned by raspiblitz.conf.
+  if [ "${jam2}" = "on" ] || [ -f /etc/systemd/system/jam2-api.service ]; then
+    echo "# Switching off jam2 (Jam v2 on JoinMarket-NG) first..."
+    if ! sudo /home/admin/config.scripts/bonus.jam2.sh off; then
+      echo "# FAIL: Could not switch off jam2."
+      exit 1
+    fi
+  fi
 
   echo "# Stopping & disabling services..."
   sudo systemctl stop ${APPID}-maker 2>/dev/null
