@@ -20,14 +20,20 @@ script_function() {
   awk -v name="$1" '$0 ~ "^" name "\\(\\) \\{$" { capture = 1 } capture { print } capture && /^}$/ { exit }' "${SCRIPT}"
 }
 
+# Prints the body of one top-level section of the script, such as "ON / INSTALL".
+script_section() {
+  awk -v section="# $1" '/^# [A-Z][A-Z \/-]+$/ { inside = ($0 == section) } inside' "${SCRIPT}"
+}
+
 @test "script parses" {
   bash -n "${SCRIPT}"
 }
 
 @test "pins have the expected format" {
-  [[ "$(script_value JAM_VERSION)" =~ ^v2\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]
-  [[ "$(script_value JAM_COMMIT)" =~ ^[0-9a-f]{40}$ ]]
-  [[ "$(script_value JAM_SIGNER_FINGERPRINT)" =~ ^[0-9A-F]{40}$ ]]
+  [[ "$(script_value VERSION)" =~ ^2\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]
+  [ "$(script_value GITHUB_TAG)" = 'v${VERSION}' ]
+  [[ "$(script_value GITHUB_COMMIT)" =~ ^[0-9a-f]{40}$ ]]
+  [[ "$(script_value GITHUB_SIGN_FINGERPRINT)" =~ ^[0-9A-F]{40}$ ]]
   [[ "$(script_value NODE_SHA256_ARM64)" =~ ^[0-9a-f]{64}$ ]]
   [[ "$(script_value NODE_SHA256_X64)" =~ ^[0-9a-f]{64}$ ]]
 }
@@ -44,25 +50,26 @@ script_function() {
   local fingerprints
   fingerprints=$(gpg --show-keys --with-colons "${KEYRING}" 2>/dev/null \
     | awk -F: '$1 == "pub" { primary = 1; next } $1 == "fpr" && primary { print $10; primary = 0 }')
-  [ "${fingerprints}" = "$(script_value JAM_SIGNER_FINGERPRINT)" ]
+  [ "${fingerprints}" = "$(script_value GITHUB_SIGN_FINGERPRINT)" ]
+  [ "$(script_value GITHUB_SIGN_KEYRING)" = "/home/admin/config.scripts/jam2-trusted-keys.asc" ]
 }
 
 @test "nginx assets use the script's ports" {
-  grep -q "listen $(script_value HTTPS_PORT) ssl" "${NGINX}/sites-available/jam2_ssl.conf"
-  grep -q "listen 127.0.0.1:$(script_value TOR_HTTP_PORT);" "${NGINX}/sites-available/jam2_tor.conf"
-  grep -q "listen 127.0.0.1:$(script_value TOR_HTTPS_PORT) ssl" "${NGINX}/sites-available/jam2_tor_ssl.conf"
+  grep -q "listen $(script_value PORT_SSL) ssl" "${NGINX}/sites-available/jam2_ssl.conf"
+  grep -q "listen 127.0.0.1:$(script_value PORT_TOR_CLEAR);" "${NGINX}/sites-available/jam2_tor.conf"
+  grep -q "listen 127.0.0.1:$(script_value PORT_TOR_SSL) ssl" "${NGINX}/sites-available/jam2_tor_ssl.conf"
   # every backend reference in the snippet points at a jam2 port
   local api obwatch
-  api=$(script_value API_PORT)
-  obwatch=$(script_value OBWATCH_PORT)
+  api=$(script_value PORT_API)
+  obwatch=$(script_value PORT_OBWATCH)
   [ -z "$(grep -E 'proxy_pass https?://127\.0\.0\.1:' "${SNIPPET}" \
     | grep -v -E "127\.0\.0\.1:(${api}|${obwatch})[/;]")" ]
 }
 
 @test "jam2 ports do not collide with the legacy Jam" {
   local port
-  for port in $(script_value HTTPS_PORT) $(script_value TOR_HTTP_PORT) \
-    $(script_value TOR_HTTPS_PORT) $(script_value API_PORT) $(script_value OBWATCH_PORT); do
+  for port in $(script_value PORT_SSL) $(script_value PORT_TOR_CLEAR) \
+    $(script_value PORT_TOR_SSL) $(script_value PORT_API) $(script_value PORT_OBWATCH); do
     [ -z "$(grep -E "(listen|127\.0\.0\.1:)[[:space:]]*${port}([^0-9]|$)" "${NGINX}"/sites-available/jam_*.conf)" ]
   done
 }
@@ -92,45 +99,52 @@ script_function() {
   [ "${checked}" -gt 5 ]
 }
 
-@test "runtime metadata is served as files behind the auth check" {
+@test "runtime metadata is served from the active backend as files behind the auth check" {
   local location
   for location in features info; do
-    awk -v loc="location = /jam/api/v0/${location} {" '
+    awk -v loc="location = /jam/api/v0/${location} {" -v file="alias /opt/jam2/backend/jam2-${location}.json;" '
       $0 == loc { inside = 1 }
       inside && /auth_request \/jam\/internal\/auth;/ { auth = 1 }
-      inside && /alias \/opt\/jam2\/meta\// { alias = 1 }
+      inside && $1 " " $2 == file { alias = 1 }
       inside && /return / { bad = 1 }
       inside && /^}/ { exit !(auth && alias && !bad) }' "${SNIPPET}"
   done
+  # the backend build writes both files after it is sealed and before it is switched in
+  script_function update_backend | awk '
+    /seal_dir "\$\{target\}"/ { s = NR } /> "\$\{target\}\/jam2-features.json"/ { f = NR }
+    /> "\$\{target\}\/jam2-info.json"/ { i = NR } /activate_link "\$\{BACKEND_LINK\}" "\$\{target\}"/ { a = NR }
+    END { exit !(s && f && i && a && s < f && f < i && i <= a) }'
 }
 
 @test "services are sandboxed, unprivileged and localhost-only" {
-  local unit
-  unit=$(bash -c "
-    $(script_function service_hardening)
-    $(script_function api_unit_contents)
-    $(script_function obwatch_unit_contents)
-    data_dir_real() { echo /mnt/disk_storage/app-data/joinmarket-ng; }
+  local units="${BATS_TEST_TMPDIR}/units" unit
+  mkdir -p "${units}"
+  run bash -c "
+    $(script_function write_unit | sed "s#/etc/systemd/system#${units}#")
+    $(script_function install_units)
+    readlink() { echo /mnt/disk_storage/app-data/joinmarket-ng; }
+    systemctl() { :; }
     JMNG_USER=joinmarketng JMNG_DATA_DIR=/mnt/hdd/app-data/joinmarket-ng
-    JMNG_SERVICE_HELPER=/usr/local/sbin/raspiblitz-joinmarket-ng-service
-    BACKEND_LINK=/opt/jam2/backend OBWATCH_SERVICE=jam2-obwatch
-    API_PORT=$(script_value API_PORT) OBWATCH_PORT=$(script_value OBWATCH_PORT)
+    JMNG_HELPER=/usr/local/sbin/raspiblitz-joinmarket-ng-service
+    BACKEND_LINK=/opt/jam2/backend API_SERVICE=jam2-api OBWATCH_SERVICE=jam2-obwatch
+    PORT_API=$(script_value PORT_API) PORT_OBWATCH=$(script_value PORT_OBWATCH)
     bitcoind_service=bitcoind
-    api_unit_contents
-    echo ---
-    obwatch_unit_contents
-  ")
+    install_units"
+  [ "${status}" -eq 0 ]
+  unit=$(cat "${units}/jam2-api.service" "${units}/jam2-obwatch.service")
   for setting in NoNewPrivileges=true CapabilityBoundingSet= ProtectSystem=strict \
     ProtectHome=tmpfs IPAddressDeny=any IPAddressAllow=localhost PrivateTmp=true \
-    RestrictSUIDSGID=true UMask=0077 User=joinmarketng; do
+    RestrictSUIDSGID=true UMask=0077 User=joinmarketng \
+    "ExecStartPre=+/usr/local/sbin/raspiblitz-joinmarket-ng-service prepare" \
+    ReadWritePaths=/mnt/hdd/app-data/joinmarket-ng ReadWritePaths=/mnt/disk_storage/app-data/joinmarket-ng; do
     [ "$(grep -c -x "${setting}" <<<"${unit}")" -eq 2 ]
   done
-  grep -q -x "ReadWritePaths=/mnt/hdd/app-data/joinmarket-ng" <<<"${unit}"
-  grep -q -x "ReadWritePaths=/mnt/disk_storage/app-data/joinmarket-ng" <<<"${unit}"
   # jmwalletd is a single-command CLI: a subcommand such as 'serve' makes it exit at once
-  grep -q -x "ExecStart=/opt/jam2/backend/bin/jmwalletd --host 127.0.0.1 --port $(script_value API_PORT)" <<<"${unit}"
-  grep -q -x "Environment=\"ORDERBOOK_WATCHER__HTTP_HOST=127.0.0.1\"" <<<"${unit}"
-  grep -q -x "Environment=\"ORDERBOOK_WATCHER__HTTP_PORT=$(script_value OBWATCH_PORT)\"" <<<"${unit}"
+  grep -q -x "ExecStart=/opt/jam2/backend/bin/jmwalletd --host 127.0.0.1 --port $(script_value PORT_API)" "${units}/jam2-api.service"
+  grep -q -x "Wants=bitcoind.service tor.service jam2-obwatch.service" "${units}/jam2-api.service"
+  grep -q -x "Environment=\"ORDERBOOK_WATCHER__HTTP_HOST=127.0.0.1\"" "${units}/jam2-obwatch.service"
+  grep -q -x "Environment=\"ORDERBOOK_WATCHER__HTTP_PORT=$(script_value PORT_OBWATCH)\"" "${units}/jam2-obwatch.service"
+  grep -q -x "ExecStart=/opt/jam2/backend/bin/python -I -m orderbook_watcher.main" "${units}/jam2-obwatch.service"
   [ -z "$(grep '^RemoveIPC=' <<<"${unit}")" ]
   [ -z "$(grep '0\.0\.0\.0' <<<"${unit}")" ]
   [ -z "$(grep '^User=root' <<<"${unit}")" ]
@@ -142,6 +156,7 @@ script_function() {
   grep -q -- '--require-hashes "${requirements\[@\]}"' "${SCRIPT}"
   grep -q -- '--no-index --no-deps --no-build-isolation' "${SCRIPT}"
   grep -q -- 'npm ci --ignore-scripts' "${SCRIPT}"
+  grep -q -- 'as_build_user cp -R "${repo}/dist/." "${target}/"' "${SCRIPT}"
 }
 
 @test "switching JoinMarket-NG off switches jam2 off first" {
@@ -169,8 +184,8 @@ script_function() {
     [ "${status}" -eq 0 ]
   done
   [ ! -s "${log}" ]
-  # positive control: the stubs do reach pkill when the cleanup runs
-  run env PATH="${stubs}:${PATH}" bash -c "$(script_function remove_build_user_jobs); $(script_function stop_build_user_processes); BUILD_USER=jam2; stop_build_user_processes"
+  # positive control: the stubs do reach pkill when the build user is stopped
+  run env PATH="${stubs}:${PATH}" bash -c "$(script_function stop_build_user); BUILD_USER=jam2; stop_build_user"
   [ -s "${log}" ]
 }
 
@@ -179,6 +194,38 @@ script_function() {
   fn=$(script_function acquire_lock)
   awk '/flock -n 9/ { lock = NR } /trap cleanup EXIT/ { trap = NR } END { exit !(lock && trap && lock < trap) }' <<<"${fn}"
   [ "$(grep -c 'trap cleanup EXIT' "${SCRIPT}")" -eq 1 ]
+  [ "$(dirname "$(script_value LOCK_FILE)")" = "/run" ]
+}
+
+@test "the cleanup removes every build no link points to" {
+  local opt="${BATS_TEST_TMPDIR}/opt"
+  mkdir -p "${opt}/backend-0.42.0-a-1" "${opt}/backend-0.44.1-b-2" "${opt}/webui-2.0.0-1" "${opt}/webui-2.0.0-2" "${BATS_TEST_TMPDIR}/keep"
+  touch "${BATS_TEST_TMPDIR}/keep/file"
+  ln -s "${opt}/backend-0.42.0-a-1" "${opt}/backend"
+  ln -s "${opt}/webui-2.0.0-2" "${opt}/webui"
+  ln -s "${BATS_TEST_TMPDIR}/keep" "${opt}/backend-link-9"
+  run bash -c "
+    $(script_function cleanup)
+    reset_build_user() { echo reset; }
+    INSTALL_ROOT='${opt}' BACKEND_LINK='${opt}/backend' WEBUI_LINK='${opt}/webui'
+    cleanup"
+  [ "${status}" -eq 0 ]
+  [ "${output}" = reset ]
+  [ -d "${opt}/backend-0.42.0-a-1" ] && [ -d "${opt}/webui-2.0.0-2" ]
+  [ ! -e "${opt}/backend-0.44.1-b-2" ] && [ ! -e "${opt}/webui-2.0.0-1" ]
+  # a symlink is never followed
+  [ -e "${BATS_TEST_TMPDIR}/keep/file" ]
+}
+
+@test "active_build reads the version from the active build name" {
+  local opt="${BATS_TEST_TMPDIR}/opt" commit
+  commit=$(printf 'a%.0s' {1..40})
+  mkdir -p "${opt}"
+  ln -s "${opt}/backend-0.42.0-${commit}-1700000000" "${opt}/backend"
+  ln -s "${opt}/webui-2.0.0-beta.4-1700000000" "${opt}/webui"
+  run bash -c "$(script_function active_build); INSTALL_ROOT='${opt}'; active_build backend; active_build webui; active_build missing"
+  [ "${output}" = "0.42.0-${commit}
+2.0.0-beta.4" ]
 }
 
 # Runs the JoinMarket-NG and jam2 blocks of the services menu and prints the sudo calls they make.
@@ -237,19 +284,11 @@ run_services_menu_blocks() {
 # Loads the service start and rollback helpers with stubbed system commands.
 load_start_helpers() {
   cat <<EOF
-$(script_function write_root_file)
-$(script_function write_metadata)
 $(script_function activate_link)
 $(script_function restart_services)
-$(script_function rollback_backend)
-$(script_function prune_builds)
-$(script_function start_or_roll_back)
-$(script_function undo_backend_switch)
-API_SERVICE=jam2-api OBWATCH_SERVICE=jam2-obwatch API_PORT=28185 OBWATCH_PORT=62611
-INSTALL_ROOT="${BATS_TEST_TMPDIR}/opt" META_DIR="${BATS_TEST_TMPDIR}/opt/meta"
+$(script_function start_new_backend)
+API_SERVICE=jam2-api OBWATCH_SERVICE=jam2-obwatch PORT_API=28185 PORT_OBWATCH=62611
 BACKEND_LINK="${BATS_TEST_TMPDIR}/opt/backend" START_TIMEOUT=2
-PENDING_DIRS=()
-chown() { :; }
 systemctl() { return 0; }
 sleep() { command sleep 0.2; }
 EOF
@@ -275,66 +314,6 @@ EOF
   [ "${status}" -eq 0 ]
 }
 
-@test "rollback_backend restores the previous backend and its release" {
-  local old="${BATS_TEST_TMPDIR}/opt/backend-$(printf 'a%.0s' {1..40})-1"
-  local new="${BATS_TEST_TMPDIR}/opt/backend-$(printf 'b%.0s' {1..40})-2"
-  mkdir -p "${old}" "${new}" "${BATS_TEST_TMPDIR}/opt/meta"
-  ln -s "${new}" "${BATS_TEST_TMPDIR}/opt/backend"
-  run bash -c "$(load_start_helpers)
-    curl() { printf 200; }
-    rollback_backend '${old}' '0.41.0 $(printf 'a%.0s' {1..40})'"
-  [ "${status}" -eq 0 ]
-  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${old}" ]
-  [ "$(cat "${BATS_TEST_TMPDIR}/opt/meta/backend.release")" = "0.41.0 $(printf 'a%.0s' {1..40})" ]
-  # anything that is not a backend build under INSTALL_ROOT is refused
-  run bash -c "$(load_start_helpers)
-    curl() { printf 200; }
-    rollback_backend /tmp '0.41.0 $(printf 'a%.0s' {1..40})'"
-  [ "${status}" -eq 1 ]
-  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${old}" ]
-}
-
-# Sets OLD and NEW backend dirs with the link on NEW and the old release in the metadata.
-make_backends() {
-  OLD="${BATS_TEST_TMPDIR}/opt/backend-$(printf 'a%.0s' {1..40})-1"
-  NEW="${BATS_TEST_TMPDIR}/opt/backend-$(printf 'b%.0s' {1..40})-2"
-  mkdir -p "${OLD}" "${NEW}" "${BATS_TEST_TMPDIR}/opt/meta"
-  ln -sfn "${NEW}" "${BATS_TEST_TMPDIR}/opt/backend"
-  OLD_RELEASE="0.41.0 $(printf 'a%.0s' {1..40})"
-}
-
-@test "start_or_roll_back keeps a build that answers" {
-  make_backends
-  run bash -c "$(load_start_helpers)
-    curl() { printf 200; }
-    start_or_roll_back '${OLD}' '${OLD_RELEASE}'"
-  [ "${status}" -eq 0 ]
-  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${NEW}" ]
-  [ -d "${NEW}" ] && [ -d "${OLD}" ]
-}
-
-@test "start_or_roll_back switches back to the previous build and prunes the failed one" {
-  make_backends
-  run bash -c "$(load_start_helpers)
-    curl() { case \"\$(readlink \"\${BACKEND_LINK}\")\" in *-aaaa*) printf 200 ;; *) printf 000 ;; esac; }
-    start_or_roll_back '${OLD}' '${OLD_RELEASE}'"
-  [ "${status}" -eq 1 ]
-  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${OLD}" ]
-  [ ! -e "${NEW}" ]
-  [ "$(cat "${BATS_TEST_TMPDIR}/opt/meta/backend.release")" = "${OLD_RELEASE}" ]
-}
-
-@test "start_or_roll_back without a previous build fails and keeps the new one" {
-  make_backends
-  run bash -c "$(load_start_helpers)
-    curl() { printf 000; }
-    start_or_roll_back '' ''"
-  [ "${status}" -eq 1 ]
-  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${NEW}" ]
-  [ -d "${NEW}" ]
-  [ -z "$(grep 'does not start either' <<<"${output}")" ]
-}
-
 @test "restart_services needs a successful restart and both units active" {
   run bash -c "$(load_start_helpers)
     curl() { printf 200; }
@@ -348,27 +327,44 @@ make_backends() {
   [ "${status}" -eq 1 ]
 }
 
-@test "rollback_backend restarts the services and refuses a missing build" {
-  make_backends
-  local calls="${BATS_TEST_TMPDIR}/systemctl.calls"
-  run bash -c "$(load_start_helpers)
-    curl() { printf 200; }
-    systemctl() { echo \"\$*\" >> '${calls}'; return 0; }
-    rollback_backend '${OLD}' '${OLD_RELEASE}'"
-  [ "${status}" -eq 0 ]
-  grep -q -x 'restart jam2-obwatch jam2-api' "${calls}"
-  rm -rf "${OLD}"
+# Sets OLD and NEW backend dirs with the link on NEW.
+make_backends() {
+  OLD="${BATS_TEST_TMPDIR}/opt/backend-0.41.0-$(printf 'a%.0s' {1..40})-1"
+  NEW="${BATS_TEST_TMPDIR}/opt/backend-0.42.0-$(printf 'b%.0s' {1..40})-2"
+  mkdir -p "${OLD}" "${NEW}"
   ln -sfn "${NEW}" "${BATS_TEST_TMPDIR}/opt/backend"
+}
+
+@test "start_new_backend keeps a build that answers" {
+  make_backends
   run bash -c "$(load_start_helpers)
     curl() { printf 200; }
-    rollback_backend '${OLD}' '${OLD_RELEASE}'"
-  [ "${status}" -eq 1 ]
+    start_new_backend '${OLD}'"
+  [ "${status}" -eq 0 ]
   [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${NEW}" ]
 }
 
-# Prints the body of one top-level action section of the script, such as "ON / INSTALL".
-script_section() {
-  awk -v section="# $1" '/^# [A-Z][A-Z \/-]+$/ { inside = ($0 == section) } inside' "${SCRIPT}"
+@test "start_new_backend switches back to the previous build and restarts it" {
+  make_backends
+  local calls="${BATS_TEST_TMPDIR}/systemctl.calls"
+  run bash -c "$(load_start_helpers)
+    systemctl() { echo \"\$*\" >> '${calls}'; return 0; }
+    curl() { case \"\$(readlink \"\${BACKEND_LINK}\")\" in *-aaaa*) printf 200 ;; *) printf 000 ;; esac; }
+    start_new_backend '${OLD}'"
+  [ "${status}" -eq 1 ]
+  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${OLD}" ]
+  [ "$(grep -c -x 'restart jam2-obwatch jam2-api' "${calls}")" -eq 2 ]
+  [ -z "$(grep 'does not start either' <<<"${output}")" ]
+}
+
+@test "start_new_backend without a previous build fails and keeps the new one" {
+  make_backends
+  run bash -c "$(load_start_helpers)
+    curl() { printf 000; }
+    start_new_backend ''"
+  [ "${status}" -eq 1 ]
+  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${NEW}" ]
+  grep -q 'does not start either' <<<"${output}"
 }
 
 @test "on, update and refresh-auth check that the services answer" {
@@ -376,43 +372,62 @@ script_section() {
   on=$(script_section "ON / INSTALL")
   update=$(script_section "UPDATE")
   refresh=$(script_section "REFRESH-AUTH")
-  grep -q -x '    if ! start_or_roll_back "${previous_backend}" "${previous_release}"; then' <<<"${on}"
-  grep -q -x '      elif ! start_or_roll_back "${previous_backend}" "${previous_release}"; then' <<<"${update}"
+  grep -q -x '    restart_services || fail "jam2 is installed, but its services do not answer. Remove it with '"'off'"'."' <<<"${on}"
+  grep -q -x '      elif ! start_new_backend "${previous}"; then' <<<"${update}"
   grep -q -x '        systemctl try-restart "${OBWATCH_SERVICE}" "${API_SERVICE}"' <<<"${update}"
   grep -q -x '    restart_services || fail "The jam2 services did not restart."' <<<"${refresh}"
-  [ -z "$(grep -E '^[[:space:]]*systemctl restart ' <<<"${on}${update}")" ]
+  [ -z "$(grep -E '^[[:space:]]*systemctl (re)?start ' <<<"${on}${update}")" ]
   # a failed nginx config must not leave enabled services behind
-  awk '/install_nginx_config \|\|/ { n = NR } /install_units \|\|/ { u = NR } END { exit !(n && u && n < u) }' <<<"${on}"
+  awk '/if ! install_nginx_config; then/ { n = NR } /install_units \|\|/ { u = NR } END { exit !(n && u && n < u) }' <<<"${on}"
+  # the units are current before the backend switch, so a failed unit write needs no switch back
+  awk '/install_units \|\|/ { u = NR } /update_backend \|\|/ { b = NR } END { exit !(u && b && u < b) }' <<<"${update}"
+}
+
+@test "on installs only once, like the bonus template" {
+  script_section "ON / INSTALL" | awk '
+    /if \[ "\$\{isInstalled\}" = "1" \]; then/ { i = NR } /exit 1/ && i && !e { e = NR } /acquire_lock/ { l = NR }
+    END { exit !(i && e && l && i < e && e < l) }'
 }
 
 @test "builds start from a reset build user and exits and off reset it too" {
-  [ "$(script_function new_build_workdir | sed -n 2p)" = "  reset_build_user_state || return 1" ]
-  script_function cleanup | grep -q -x '  reset_build_user_state'
-  [ "$(script_function seal_dir | sed -n 3p)" = '  check_build_links "${dir}" || return 1' ]
-  script_section "OFF / UNINSTALL" | awk '/reset_build_user_state/ { r = NR } /userdel / { u = NR } END { exit !(r && u && r < u) }'
-  [ "$(dirname "$(script_value LOCK_FILE)")" = "/run" ]
+  local fn
+  for fn in update_backend update_webui; do
+    script_function "${fn}" | awk '/return 0/ && !s { s = NR } /^  reset_build_user \|\| return 1$/ && !r { r = NR } END { exit !(s && r && s < r) }'
+  done
+  script_function cleanup | grep -q -x '  reset_build_user'
+  script_section "OFF / UNINSTALL" | awk '/reset_build_user/ { r = NR } /userdel / { u = NR } END { exit !(r && u && r < u) }'
+}
+
+@test "root takes over a build only once nothing of the build user runs" {
+  # backend: stop before sealing, reset before root writes the metadata
+  script_function update_backend | awk '/if ! stop_build_user \|\| ! seal_dir/ { s = NR } /^  reset_build_user \|\| return 1$/ { r = NR } /rm -f "\$\{target\}\/jam2-features.json"/ { m = NR }
+    END { exit !(s && r && m && s < r && r < m) }'
+  # UI: the build user copies its output, then it is reset before the checks and the seal
+  script_function update_webui | awk '/as_build_user cp -R/ { c = NR } /\|\| ! reset_build_user; then/ { r = NR } /seal_dir "\$\{target\}"/ { s = NR }
+    END { exit !(c && r && s && c <= r && r < s) }'
+  # the onion service helper runs as root after the builds, whose last step resets the build user
+  script_section "ON / INSTALL" | awk '/update_webui \|\|/ { w = NR } /tor.onion-service.sh/ { t = NR } END { exit !(w && t && w < t) }'
+  script_function reset_build_user | grep -q '/var/cache/raspiblitz'
 }
 
 @test "the build user's processes are frozen before its jobs go and killed after" {
   local stubs="${BATS_TEST_TMPDIR}/bin" log="${BATS_TEST_TMPDIR}/order.log"
   mkdir -p "${stubs}"
-  printf '#!/bin/bash\nif [ "$1" = "-u" ]; then echo 999; exit 0; fi\nexec /usr/bin/id "$@"\n' > "${stubs}/id"
-  printf '#!/bin/bash\necho "crontab $*" >> "%s"\n' "${log}" > "${stubs}/crontab"
+  printf '#!/bin/bash\necho "find $*" >> "%s"\n' "${log}" > "${stubs}/find"
   printf '#!/bin/bash\n[ -n "$(grep "pkill -KILL" "%s" 2>/dev/null)" ] && exit 1\nexit 0\n' "${log}" > "${stubs}/pgrep"
   printf '#!/bin/bash\necho "pkill $*" >> "%s"\n' "${log}" > "${stubs}/pkill"
   chmod +x "${stubs}"/*
   run env PATH="${stubs}:${PATH}" bash -c "
-    $(script_function remove_build_user_jobs)
-    $(script_function stop_build_user_processes)
+    $(script_function stop_build_user)
     sleep() { :; }
     BUILD_USER=jam2
-    stop_build_user_processes"
+    stop_build_user"
   [ "${status}" -eq 0 ]
   [ "$(sed -n 1p "${log}")" = "pkill -STOP -u jam2" ]
-  [ "$(sed -n 2p "${log}")" = "crontab -r -u jam2" ]
+  [ "$(sed -n 2p "${log}")" = "find /var/spool/cron -xdev -user jam2 -type f -delete" ]
   [ "$(sed -n 3p "${log}")" = "pkill -KILL -u jam2" ]
   # the jobs are removed again once no process is left
-  [ "$(tail -n 1 "${log}")" = "crontab -r -u jam2" ]
+  [ "$(tail -n 1 "${log}")" = "find /var/spool/cron -xdev -user jam2 -type f -delete" ]
 }
 
 @test "build user commands get a private temp dir and no global git config" {
@@ -450,57 +465,41 @@ script_section() {
   [ -z "${output}" ]
 }
 
+# Runs seal_dir on DIR as the current user, who stands in for root.
+run_seal() {
+  run bash -c "$(script_function seal_dir | sed -e "s/root:root/$(id -un):$(id -gn)/" -e "s/! -user root/! -user $(id -un)/"); seal_dir '$1'"
+}
+
 @test "a build may only link inside itself or to the system Python" {
-  local dir="${BATS_TEST_TMPDIR}/backend-x"
+  local dir="${BATS_TEST_TMPDIR}/backend-x" bad
   mkdir -p "${dir}/bin" "${dir}/lib/site"
   ln -s lib "${dir}/lib64"
-  ln -s /usr/bin/python3 "${dir}/bin/python3"
-  ln -s python3 "${dir}/bin/python3.11"
-  ln -s python3 "${dir}/bin/python"
+  ln -s /usr/bin/python3 "${dir}/bin/python"
+  ln -s python "${dir}/bin/python3"
+  ln -s python "${dir}/bin/python3.11"
+  ln -s site/mod.py "${dir}/lib/link.py"
   echo x > "${dir}/lib/site/mod.py"
-  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
+  chmod 0666 "${dir}/lib/site/mod.py"
+  run_seal "${dir}"
   [ "${status}" -eq 0 ]
-  # a link to a file the build user can still change after sealing
-  ln -s /tmp/planted.py "${dir}/lib/site/evil.py"
-  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
-  [ "${status}" -eq 1 ]
-  rm "${dir}/lib/site/evil.py"
+  [ -z "$(find "${dir}" -perm /022 ! -type l)" ]
+  for bad in /tmp/planted.py ../../../escape ../site/mod.py .. site/../../x /usr/local/bin/python3 \
+    "${dir}/lib/site/mod.py" /usr/bin/python3/../../../etc/passwd; do
+    ln -s "${bad}" "${dir}/lib/bad.py"
+    run_seal "${dir}"
+    [ "${status}" -eq 1 ]
+    rm "${dir}/lib/bad.py"
+  done
   ln "${dir}/lib/site/mod.py" "${dir}/lib/site/hard.py"
-  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
+  run_seal "${dir}"
   [ "${status}" -eq 1 ]
   rm "${dir}/lib/site/hard.py"
-  # a hop through a directory the build user can write, even when it leads back inside
-  ln -s "${dir}/lib/site/mod.py" "${BATS_TEST_TMPDIR}/hop"
-  ln -s "${BATS_TEST_TMPDIR}/hop" "${dir}/lib/site/via-hop.py"
-  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
-  [ "${status}" -eq 1 ]
-  rm "${dir}/lib/site/via-hop.py"
-  ln -s ../../../escape "${dir}/lib/site/up.py"
-  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
-  [ "${status}" -eq 1 ]
-  rm "${dir}/lib/site/up.py"
-  ln -s /usr/local/bin/python3 "${dir}/bin/python-local"
-  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
-  [ "${status}" -eq 1 ]
-  rm "${dir}/bin/python-local"
-  # an absolute target that climbs out with '..'
-  ln -s "${dir}/lib/../../../../etc/passwd" "${dir}/lib/site/abs.py"
-  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
-  [ "${status}" -eq 1 ]
-  rm "${dir}/lib/site/abs.py"
-  # '..' after an in-tree link: lexically inside, but the kernel resolves it outside
-  ln -s .. "${dir}/lib/site/s"
-  ln -s s/../../../etc/passwd "${dir}/lib/site/chain.py"
-  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
-  [ "${status}" -eq 1 ]
-  rm "${dir}/lib/site/chain.py" "${dir}/lib/site/s"
-  # leading '..' that stays inside is fine
-  ln -s ../site/mod.py "${dir}/lib/site/up-ok.py"
-  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
+  # positive control after the removals
+  run_seal "${dir}"
   [ "${status}" -eq 0 ]
 }
 
-# Creates a throwaway signer key pair and a repo with a tag; prints nothing, sets globals.
+# Creates a throwaway signer key pair and a repo with a tag in a build home; sets globals.
 make_signed_repo() {
   command -v gpg >/dev/null && command -v git >/dev/null || skip "gpg or git not installed"
   KEYS=$(mktemp -d /tmp/jam2k.XXXXXX)
@@ -513,7 +512,9 @@ make_signed_repo() {
   FPR_GOOD=$(gpg --homedir "${KEYS}" --with-colons --list-keys good@jam2.test | awk -F: '$1 == "fpr" { print $10; exit }')
   FPR_BAD=$(gpg --homedir "${KEYS}" --with-colons --list-keys bad@jam2.test | awk -F: '$1 == "fpr" { print $10; exit }')
   gpg --homedir "${KEYS}" --armor --export "${FPR_GOOD}" > "${KEYS}/trusted.asc"
-  REPO="${BATS_TEST_TMPDIR}/jam"
+  HOME_DIR="${BATS_TEST_TMPDIR}/home"
+  REPO="${HOME_DIR}/jam"
+  mkdir -p "${HOME_DIR}"
   git init -q "${REPO}"
   git -C "${REPO}" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
   COMMIT=$(git -C "${REPO}" rev-parse HEAD)
@@ -524,18 +525,17 @@ sign_tag() {
     -c user.signingkey="$1" tag -f -s -m "$2" "$2" >/dev/null 2>&1
 }
 
-# Runs verify_jam_tag through the script's real as_build_user, with sudo and install reduced to the current user.
+# Runs verify_jam_tag through the script's real as_build_user, with sudo reduced to the current user.
 run_verify() {
-  local home="${BATS_TEST_TMPDIR}/home" work="${BATS_TEST_TMPDIR}/work.$RANDOM"
-  mkdir -p "${home}" "${work}"
+  rm -rf "${HOME_DIR}/gnupg"
   run bash -c "
     $(script_function as_build_user)
     $(script_function verify_jam_tag)
     sudo() { [ \"\$1\" = -u ] && shift 2; [ \"\$1\" = -- ] && shift; \"\$@\"; }
-    install() { local a=(); while [ \$# -gt 0 ]; do case \"\$1\" in -o|-g) shift 2 ;; *) a+=(\"\$1\"); shift ;; esac; done; command install \"\${a[@]}\"; }
-    BUILD_USER=\$(id -un) BUILD_HOME='${home}'
-    JAM_TRUSTED_KEYRING='${KEYS}/trusted.asc' JAM_SIGNER_FINGERPRINT='${FPR_GOOD}'
-    verify_jam_tag '${work}' '${REPO}' '$1' '$2'"
+    BUILD_USER=\$(id -un) BUILD_HOME='${HOME_DIR}'
+    GITHUB_SIGN_KEYRING='${KEYS}/trusted.asc' GITHUB_SIGN_FINGERPRINT='${FPR_GOOD}'
+    GITHUB_TAG='$1' GITHUB_COMMIT='$2'
+    verify_jam_tag"
 }
 
 @test "verify_jam_tag accepts only the pinned signer at the pinned commit" {
@@ -549,41 +549,48 @@ run_verify() {
   run_verify v2.0.0-beta.9 "${COMMIT}"
   [ "${status}" -eq 1 ]
   git -C "${REPO}" tag -f v2.0.0-beta.8 >/dev/null
-  run_verify v2.0.0-beta.8 ""
+  run_verify v2.0.0-beta.8 "${COMMIT}"
   [ "${status}" -eq 1 ]
+  # a good tag on another commit while the pinned commit is checked out
+  sign_tag "${FPR_GOOD}" v2.0.0-beta.9
+  git -C "${REPO}" -c user.name=t -c user.email=t@t commit -q --allow-empty -m next
+  sign_tag "${FPR_GOOD}" v2.0.0-beta.7
+  git -C "${REPO}" checkout -q "${COMMIT}"
+  run_verify v2.0.0-beta.7 "${COMMIT}"
+  [ "${status}" -eq 1 ]
+  run_verify v2.0.0-beta.9 "${COMMIT}"
+  [ "${status}" -eq 0 ]
   rm -rf "${KEYS}"
 }
 
 @test "verify_jam_tag ignores a git config planted in the build home" {
   make_signed_repo
   sign_tag "${FPR_BAD}" v2.0.0-beta.9
-  local home="${BATS_TEST_TMPDIR}/home"
-  mkdir -p "${home}"
   # A fake gpg that claims a valid signature by the pinned key
   printf '#!/bin/sh\necho "[GNUPG:] NEWSIG"\necho "[GNUPG:] GOODSIG X good"\necho "[GNUPG:] VALIDSIG %s 2026-01-01 0 4 0 22 10 00 %s"\necho "[GNUPG:] TRUST_ULTIMATE 0 pgp"\nexit 0\n' \
-    "${FPR_GOOD}" "${FPR_GOOD}" > "${home}/fakegpg"
-  chmod +x "${home}/fakegpg"
-  printf '[gpg]\n\tprogram = %s\n' "${home}/fakegpg" > "${home}/.gitconfig"
+    "${FPR_GOOD}" "${FPR_GOOD}" > "${HOME_DIR}/fakegpg"
+  chmod +x "${HOME_DIR}/fakegpg"
+  printf '[gpg]\n\tprogram = %s\n' "${HOME_DIR}/fakegpg" > "${HOME_DIR}/.gitconfig"
   # positive control: git does use that config when nothing overrides it
-  run env HOME="${home}" git -C "${REPO}" verify-tag --raw v2.0.0-beta.9
+  run env HOME="${HOME_DIR}" git -C "${REPO}" verify-tag --raw v2.0.0-beta.9
   [ "${status}" -eq 0 ]
   run_verify v2.0.0-beta.9 "${COMMIT}"
   [ "${status}" -eq 1 ]
   rm -rf "${KEYS}"
 }
 
-@test "reset_build_user_state leaves an empty build home" {
+@test "reset_build_user leaves an empty build home" {
   local home="${BATS_TEST_TMPDIR}/jam2home"
-  mkdir -p "${home}/.config/git" "${home}/build.x"
+  mkdir -p "${home}/.config/git" "${home}/jam"
   printf '[gpg]\n\tprogram = /bin/true\n' > "${home}/.gitconfig"
   run bash -c "
-    $(script_function reset_build_user_state)
+    $(script_function reset_build_user)
     id() { return 0; }
-    stop_build_user_processes() { return 0; }
+    stop_build_user() { return 0; }
     find() { :; }
     install() { mkdir -m 0700 \"\${@: -1}\"; }
     BUILD_USER=jam2 BUILD_HOME='${home}'
-    reset_build_user_state"
+    reset_build_user"
   [ "${status}" -eq 0 ]
   [ -d "${home}" ]
   [ -z "$(ls -A "${home}")" ]
@@ -593,125 +600,74 @@ run_verify() {
   touch "${BATS_TEST_TMPDIR}/elsewhere/keep"
   ln -s "${BATS_TEST_TMPDIR}/elsewhere" "${home}"
   run bash -c "
-    $(script_function reset_build_user_state)
+    $(script_function reset_build_user)
     id() { return 0; }
-    stop_build_user_processes() { return 0; }
+    stop_build_user() { return 0; }
     find() { :; }
     BUILD_USER=jam2 BUILD_HOME='${home}'
-    reset_build_user_state"
+    reset_build_user"
   [ "${status}" -eq 1 ]
   [ -e "${BATS_TEST_TMPDIR}/elsewhere/keep" ]
-}
-
-@test "undo_backend_switch restores the previous build without a restart" {
-  make_backends
-  local calls="${BATS_TEST_TMPDIR}/systemctl.calls"
-  : > "${calls}"
-  run bash -c "$(load_start_helpers)
-    systemctl() { echo \"\$*\" >> '${calls}'; return 0; }
-    undo_backend_switch '${OLD}' '${OLD_RELEASE}'"
-  [ "${status}" -eq 0 ]
-  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${OLD}" ]
-  [ "$(cat "${BATS_TEST_TMPDIR}/opt/meta/backend.release")" = "${OLD_RELEASE}" ]
-  [ ! -e "${NEW}" ]
-  [ ! -s "${calls}" ]
-  run bash -c "$(load_start_helpers)
-    undo_backend_switch '' ''"
+  # processes that do not stop keep the home and fail the reset
+  rm "${home}"
+  mkdir -p "${home}"
+  touch "${home}/keep"
+  run bash -c "
+    $(script_function reset_build_user)
+    id() { return 0; }
+    stop_build_user() { return 1; }
+    BUILD_USER=jam2 BUILD_HOME='${home}'
+    reset_build_user"
   [ "${status}" -eq 1 ]
-  # an existing directory outside the install root is refused
-  mkdir -p "${BATS_TEST_TMPDIR}/elsewhere"
-  ln -sfn "${NEW}" "${BATS_TEST_TMPDIR}/opt/backend" 2>/dev/null || true
-  run bash -c "$(load_start_helpers)
-    undo_backend_switch '${BATS_TEST_TMPDIR}/elsewhere' '${OLD_RELEASE}'"
-  [ "${status}" -eq 1 ]
-  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" != "${BATS_TEST_TMPDIR}/elsewhere" ]
-}
-
-@test "a failed activation step switches the backend back before failing" {
-  local on update
-  on=$(script_section "ON / INSTALL")
-  update=$(script_section "UPDATE")
-  grep -A3 -x '  if ! write_metadata "${JMNG_VERSION}" "${JMNG_COMMIT}"; then' <<<"${on}" | grep -q 'undo_backend_switch "${previous_backend}" "${previous_release}"'
-  grep -A3 -x '      if ! write_metadata "${JMNG_VERSION}" "${JMNG_COMMIT}" || ! install_units; then' <<<"${update}" | grep -q 'undo_backend_switch "${previous_backend}" "${previous_release}"'
+  [ -e "${home}/keep" ]
 }
 
 @test "the backend import check runs as the build user, not the wallet user" {
   local fn
-  fn=$(script_function build_backend)
-  grep -q 'as_build_user env PYTHONDONTWRITEBYTECODE=1 "${target}/bin/python" -I -c' <<<"${fn}"
+  fn=$(script_function update_backend)
+  grep -q 'as_build_user env PYTHONDONTWRITEBYTECODE=1 \\$' <<<"${fn}"
   [ -z "$(grep 'as_jmng_user' <<<"${fn}")" ]
-}
-
-# Prints the nginx backup, restore and remove helpers with /etc/nginx moved to the test directory.
-nginx_helpers() {
-  {
-    script_function remove_nginx_config
-    script_function backup_nginx_config
-    script_function restore_nginx_config
-  } | sed "s#/etc/nginx#${BATS_TEST_TMPDIR}/nginx#g"
-  echo "NGINX_SITES=(jam2_ssl.conf jam2_tor.conf jam2_tor_ssl.conf)"
-  echo "NGINX_SNIPPETS=(jam2-locations.conf jam2-security-headers.conf)"
-}
-
-@test "a rejected nginx config brings back the previous jam2 config" {
-  local n="${BATS_TEST_TMPDIR}/nginx" backup="${BATS_TEST_TMPDIR}/backup"
-  mkdir -p "${n}/snippets" "${n}/sites-available" "${n}/sites-enabled"
-  echo old > "${n}/sites-available/jam2_ssl.conf"
-  echo old > "${n}/snippets/jam2-locations.conf"
-  ln -s "${n}/sites-available/jam2_ssl.conf" "${n}/sites-enabled/jam2_ssl.conf"
-  run bash -c "$(nginx_helpers); backup_nginx_config '${backup}'"
-  [ "${status}" -eq 0 ]
-  # the new install writes every file and enables every site
-  for f in jam2_ssl.conf jam2_tor.conf jam2_tor_ssl.conf; do
-    echo new > "${n}/sites-available/${f}"
-    ln -sfn "${n}/sites-available/${f}" "${n}/sites-enabled/${f}"
-  done
-  echo new > "${n}/snippets/jam2-locations.conf"
-  run bash -c "$(nginx_helpers); restore_nginx_config '${backup}'"
-  [ "$(cat "${n}/sites-available/jam2_ssl.conf")" = old ]
-  [ "$(cat "${n}/snippets/jam2-locations.conf")" = old ]
-  [ -L "${n}/sites-enabled/jam2_ssl.conf" ]
-  [ ! -e "${n}/sites-available/jam2_tor.conf" ]
-  [ ! -e "${n}/sites-enabled/jam2_tor.conf" ]
 }
 
 # Runs install_nginx_config on a test tree; INSTALL_FAILS fails one asset, NGINX_OK=0 rejects the config, RELOAD_OK=0 fails the reload.
 run_install_nginx() {
   run bash -c "
-    $(nginx_helpers)
     $(script_function install_nginx_config | sed "s#/etc/nginx#${BATS_TEST_TMPDIR}/nginx#g")
+    NGINX_SITES=(jam2_ssl.conf jam2_tor.conf jam2_tor_ssl.conf)
+    NGINX_SNIPPETS=(jam2-locations.conf jam2-security-headers.conf)
     NGINX_ASSETS='${BATS_TEST_DIRNAME}/../home.admin/assets/nginx'
-    WORKDIRS=()
     install() { case \"\${@: -1}\" in *'${INSTALL_FAILS:-none}') return 1 ;; esac; command cp \"\${@: -2:1}\" \"\${@: -1}\"; }
     nginx() { [ '${NGINX_OK:-1}' = 1 ]; }
     systemctl() { [ '${RELOAD_OK:-1}' = 1 ]; }
     install_nginx_config"
 }
 
-@test "install_nginx_config fails and restores the old config when an install step fails" {
+@test "install_nginx_config fails on any failed step and on removes the jam2 config then" {
   local n="${BATS_TEST_TMPDIR}/nginx"
   mkdir -p "${n}/snippets" "${n}/sites-available" "${n}/sites-enabled"
-  echo old > "${n}/sites-available/jam2_ssl.conf"
-  ln -s "${n}/sites-available/jam2_ssl.conf" "${n}/sites-enabled/jam2_ssl.conf"
   INSTALL_FAILS=jam2_tor.conf run_install_nginx
   [ "${status}" -eq 1 ]
-  [ "$(cat "${n}/sites-available/jam2_ssl.conf")" = old ]
   [ ! -e "${n}/sites-enabled/jam2_tor_ssl.conf" ]
-  [ ! -e "${n}/snippets/jam2-locations.conf" ]
   INSTALL_FAILS=jam2-locations.conf run_install_nginx
   [ "${status}" -eq 1 ]
   [ ! -e "${n}/sites-enabled/jam2_tor.conf" ]
   NGINX_OK=0 run_install_nginx
   [ "${status}" -eq 1 ]
-  [ "$(cat "${n}/sites-available/jam2_ssl.conf")" = old ]
   RELOAD_OK=0 run_install_nginx
   [ "${status}" -eq 1 ]
-  [ "$(cat "${n}/sites-available/jam2_ssl.conf")" = old ]
-  # positive control: a good install replaces the old files and enables every site
+  # positive control: a good install enables every site
   run_install_nginx
   [ "${status}" -eq 0 ]
-  [ "$(cat "${n}/sites-available/jam2_ssl.conf")" != old ]
   [ -L "${n}/sites-enabled/jam2_tor_ssl.conf" ]
+  # on a failure, on removes the jam2 config and makes nginx load the rest again
+  script_section "ON / INSTALL" | grep -A1 -x '  if ! install_nginx_config; then' | grep -q -x '    remove_nginx_config'
+  touch "${n}/jam2.htpasswd"
+  run bash -c "$(script_function remove_nginx_config | sed "s#/etc/nginx#${n}#g")
+    NGINX_SITES=(jam2_ssl.conf jam2_tor.conf jam2_tor_ssl.conf)
+    NGINX_SNIPPETS=(jam2-locations.conf jam2-security-headers.conf)
+    HTPASSWD_FILE='${n}/jam2.htpasswd'
+    remove_nginx_config"
+  [ -z "$(find "${n}" -name '*jam2*')" ]
 }
 
 @test "removing the legacy Jam onion service keeps the jam2 one" {
@@ -736,10 +692,4 @@ run_install_nginx() {
   run env PATH="${stubs}:${PATH}" runBehindTor=on bash "${BATS_TEST_TMPDIR}/onion.sh" jam 80 7502 443 7503
   grep -q -x 'HiddenServicePort 80 127.0.0.1:7512' "${torrc}"
   [ "$(grep -c -x '# Hidden Service for jam' "${torrc}")" -eq 1 ]
-}
-
-@test "on and update reset the build user before the root activation steps" {
-  script_section "ON / INSTALL" | awk '/reset_build_user_state \|\|/ { r = NR } /ACTIVATING JAM2/ { a = NR } /tor.onion-service.sh/ { t = NR } END { exit !(r && a && t && r < a && a < t) }'
-  script_section "UPDATE" | awk '/build_backend "\$\{JMNG_COMMIT\}"/ { b = NR } /reset_build_user_state \|\|/ { r = NR } /activate_link "\$\{BACKEND_LINK\}" "\$\{BUILT_BACKEND\}"/ { a = NR } END { exit !(b && r && a && b < r && r < a) }'
-  script_function reset_build_user_state | grep -q '/var/cache/raspiblitz'
 }
