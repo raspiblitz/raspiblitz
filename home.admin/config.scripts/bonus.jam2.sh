@@ -135,12 +135,14 @@ acquire_lock() {
   trap cleanup EXIT
 }
 
-# Resets the build user and removes every build no link points to (failed and replaced ones).
+# Resets the build user and removes every build no link points to (failed and replaced ones),
+# except the previous backend of an update that has not passed its start check.
 cleanup() {
   local dir
   reset_build_user
   for dir in "${INSTALL_ROOT}"/backend-* "${INSTALL_ROOT}"/webui-*; do
-    if [ -e "${dir}" ] && [ "${dir}" != "$(readlink "${BACKEND_LINK}")" ] && [ "${dir}" != "$(readlink "${WEBUI_LINK}")" ]; then
+    if [ -e "${dir}" ] && [ "${dir}" != "$(readlink "${BACKEND_LINK}")" ] && [ "${dir}" != "$(readlink "${WEBUI_LINK}")" ] \
+      && [ "${dir}" != "${previous:-}" ]; then
       rm -rf --one-file-system -- "${dir}"
     fi
   done
@@ -285,7 +287,7 @@ seal_dir() {
   while IFS= read -r -d '' link; do
     case "$(readlink "${link}")" in
       /usr/bin/python3 | /usr/bin/python3.[0-9] | /usr/bin/python3.[0-9][0-9]) ;;
-      # a relative target without '..' cannot leave the build, also not through another link in it
+      # a relative target without '..' stays in the build or reaches the system Python through another link
       /* | .. | ../* | */.. | */../*)
         echo "# FAIL: ${link} may point outside the build."
         return 1
@@ -351,7 +353,12 @@ update_backend() {
   fi
   # precompiled, so the read-only venv never writes bytecode
   as_build_user "${target}/bin/python" -I -m compileall -q "${target}/lib" >/dev/null
-  if ! stop_build_user || ! seal_dir "${target}"; then
+  stop_build_user || return 1
+  # the runtime metadata for Jam switches with the backend; rm -f first, so root never writes through a planted link
+  rm -f "${target}/jam2-features.json" "${target}/jam2-info.json"
+  if ! printf '{"features":{"logs":true}}\n' > "${target}/jam2-features.json" \
+    || ! printf '{"backend":{"name":"joinmarket-ng","version":"%s"}}\n' "${JMNG_VERSION}" > "${target}/jam2-info.json" \
+    || ! seal_dir "${target}"; then
     return 1
   fi
   # importing runs package code, so only as the build user, which cannot reach the wallets
@@ -360,13 +367,7 @@ update_backend() {
     echo "# FAIL: The backend does not import."
     return 1
   fi
-  reset_build_user || return 1
-
-  # the runtime metadata for Jam switches together with the backend
-  rm -f "${target}/jam2-features.json" "${target}/jam2-info.json"
-  printf '{"features":{"logs":true}}\n' > "${target}/jam2-features.json" \
-    && printf '{"backend":{"name":"joinmarket-ng","version":"%s"}}\n' "${JMNG_VERSION}" > "${target}/jam2-info.json" \
-    && activate_link "${BACKEND_LINK}" "${target}"
+  reset_build_user && activate_link "${BACKEND_LINK}" "${target}"
 }
 
 # Checks the Jam checkout in the build home: its tag is signed by the pinned key and points to the pinned commit,
@@ -665,7 +666,7 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
 
   # dont run install if already installed
   if [ "${isInstalled}" = "1" ]; then
-    echo "# ${APPID} is already installed."
+    echo "# ${APPID} is already installed. To install it again, run 'off' first."
     exit 1
   fi
   if [ "${runBehindTor}" != "on" ]; then
@@ -699,7 +700,7 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
 
   # the services, enabled only after nginx accepted the config
   echo "# create systemd services: ${API_SERVICE} and ${OBWATCH_SERVICE}"
-  install_units || fail "Could not install the jam2 services."
+  install_units || fail "Could not install the jam2 services. Remove jam2 with 'off', then try again."
 
   # open the port in the firewall
   echo "# updating Firewall"
@@ -759,6 +760,8 @@ if [ "$1" = "update" ]; then
       elif ! start_new_backend "${previous}"; then
         fail "The new backend did not start."
       fi
+      # started, so the previous build can go at exit
+      previous=""
       echo "# Backend updated to JoinMarket-NG ${JMNG_VERSION}."
     fi
   fi

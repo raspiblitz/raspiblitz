@@ -666,7 +666,7 @@ Then try activating jam2 again in SERVICES.\n
       if [ ${errorOnInstall} -eq 0 ]; then
         sudo /home/admin/config.scripts/bonus.jam2.sh menu
       else
-        whiptail --title 'FAIL' --msgbox "jam2 installation is cancelled\nTry again from the menu or install from the terminal with:\nsudo /home/admin/config.scripts/bonus.jam2.sh on" 9 65
+        whiptail --title 'FAIL' --msgbox "jam2 installation is cancelled\nClean up and try again from the terminal with:\nsudo /home/admin/config.scripts/bonus.jam2.sh off\nsudo /home/admin/config.scripts/bonus.jam2.sh on" 10 65
       fi
     fi
   fi

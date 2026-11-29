@@ -109,11 +109,13 @@ script_section() {
       inside && /return / { bad = 1 }
       inside && /^}/ { exit !(auth && alias && !bad) }' "${SNIPPET}"
   done
-  # the backend build writes both files after it is sealed and before it is switched in
+  # once nothing of the build user runs, root removes whatever is at both names, writes them and seals them with the build
   script_function update_backend | awk '
-    /seal_dir "\$\{target\}"/ { s = NR } /> "\$\{target\}\/jam2-features.json"/ { f = NR }
-    /> "\$\{target\}\/jam2-info.json"/ { i = NR } /activate_link "\$\{BACKEND_LINK\}" "\$\{target\}"/ { a = NR }
-    END { exit !(s && f && i && a && s < f && f < i && i <= a) }'
+    /^  stop_build_user \|\| return 1$/ { st = NR }
+    $0 == "  rm -f \"${target}/jam2-features.json\" \"${target}/jam2-info.json\"" { r = NR }
+    /> "\$\{target\}\/jam2-features.json"/ { f = NR } /> "\$\{target\}\/jam2-info.json"/ { i = NR }
+    /\|\| ! seal_dir "\$\{target\}"; then/ { s = NR } /activate_link "\$\{BACKEND_LINK\}" "\$\{target\}"/ { a = NR }
+    END { exit !(st && r && f && i && s && a && st < r && r < f && f < i && i < s && s < a) }'
 }
 
 @test "services are sandboxed, unprivileged and localhost-only" {
@@ -157,6 +159,14 @@ script_section() {
   grep -q -- '--no-index --no-deps --no-build-isolation' "${SCRIPT}"
   grep -q -- 'npm ci --ignore-scripts' "${SCRIPT}"
   grep -q -- 'as_build_user cp -R "${repo}/dist/." "${target}/"' "${SCRIPT}"
+  # the pins are checked before anything runs
+  grep -q -F 'echo "${NODE_SHA256}  ${BUILD_HOME}/node.tar.xz" | sha256sum --check --strict --quiet' "${SCRIPT}"
+  grep -q -F -- "--require-hashes --only-binary :all: -r" "${SCRIPT}"
+  grep -q -F 'as_build_user "${pip[@]}" check' "${SCRIPT}"
+  grep -q -F 'npm_config_ignore_scripts=true' "${SCRIPT}"
+  grep -q -F "grep -q -- '--hash=sha256:'" "${SCRIPT}"
+  grep -q -F '[ "$(as_build_user git -C "${src}" rev-parse HEAD)" != "${JMNG_COMMIT}" ]' "${SCRIPT}"
+  grep -q -F '[ "${verified}" != "${JMNG_COMMIT}" ]' "${SCRIPT}"
   # only plain files and directories of the UI build are published
   script_function update_webui | grep -q -F '[ -n "$(find "${target}" ! -type f ! -type d -print -quit)" ]' 
 }
@@ -218,6 +228,15 @@ script_section() {
   # a symlink is never followed
   [ -e "${BATS_TEST_TMPDIR}/keep/file" ]
   [ ! -e "${opt}/backend-link-9" ]
+  # the previous backend of an update that has not passed its start check stays
+  mkdir -p "${opt}/backend-0.44.1-b-2"
+  run bash -c "
+    $(script_function cleanup)
+    reset_build_user() { :; }
+    INSTALL_ROOT='${opt}' BACKEND_LINK='${opt}/backend' WEBUI_LINK='${opt}/webui' previous='${opt}/backend-0.44.1-b-2'
+    cleanup"
+  [ -d "${opt}/backend-0.44.1-b-2" ]
+  script_section "UPDATE" | grep -A4 -x '      elif ! start_new_backend "${previous}"; then' | grep -q -x '      previous=""'
 }
 
 @test "active_build reads the version from the active build name" {
@@ -381,9 +400,9 @@ make_backends() {
   grep -q -x '    restart_services || fail "The jam2 services did not restart."' <<<"${refresh}"
   [ -z "$(grep -E '^[[:space:]]*systemctl (re)?start ' <<<"${on}${update}")" ]
   # a failed nginx config must not leave enabled services behind
-  awk '/if ! install_nginx_config; then/ { n = NR } /install_units \|\|/ { u = NR } END { exit !(n && u && n < u) }' <<<"${on}"
+  awk '/if ! install_nginx_config; then/ && !n { n = NR } /install_units/ && !u { u = NR } END { exit !(n && u && n < u) }' <<<"${on}"
   # the units are current before the backend switch, so a failed unit write needs no switch back
-  awk '/install_units \|\|/ { u = NR } /update_backend \|\|/ { b = NR } END { exit !(u && b && u < b) }' <<<"${update}"
+  awk '/install_units/ && !u { u = NR } /update_backend/ && !b { b = NR } END { exit !(u && b && u < b) }' <<<"${update}"
 }
 
 @test "on installs only once, like the bonus template" {
@@ -395,22 +414,30 @@ make_backends() {
 @test "builds start from a reset build user and exits and off reset it too" {
   local fn
   for fn in update_backend update_webui; do
-    script_function "${fn}" | awk '/return 0/ && !s { s = NR } /^  reset_build_user \|\| return 1$/ && !r { r = NR } END { exit !(s && r && s < r) }'
+    script_function "${fn}" | awk '/return 0/ && !s { s = NR } /^  reset_build_user \|\| return 1$/ && !r { r = NR } /as_build_user/ && !b { b = NR }
+      END { exit !(s && r && b && s < r && r < b) }'
   done
   script_function cleanup | grep -q -x '  reset_build_user'
   script_section "OFF / UNINSTALL" | awk '/reset_build_user/ { r = NR } /userdel / { u = NR } END { exit !(r && u && r < u) }'
 }
 
 @test "root takes over a build only once nothing of the build user runs" {
-  # backend: stop before sealing, reset before root writes the metadata
-  script_function update_backend | awk '/if ! stop_build_user \|\| ! seal_dir/ { s = NR } /^  reset_build_user \|\| return 1$/ { r = NR } /rm -f "\$\{target\}\/jam2-features.json"/ { m = NR }
-    END { exit !(s && r && m && s < r && r < m) }'
+  # backend: stopped before root writes the metadata and seals, reset after the import check and before the switch
+  script_function update_backend | awk '/^  stop_build_user \|\| return 1$/ { st = NR } /rm -f "\$\{target\}\/jam2-features.json"/ { m = NR }
+    /PYTHONDONTWRITEBYTECODE=1/ { i = NR } /^  reset_build_user && activate_link/ { r = NR }
+    END { exit !(st && m && i && r && st < m && m < i && i < r) }'
   # UI: the build user copies its output, then it is reset before the checks and the seal
   script_function update_webui | awk '/as_build_user cp -R/ { c = NR } /\|\| ! reset_build_user; then/ { r = NR } /seal_dir "\$\{target\}"/ { s = NR }
     END { exit !(c && r && s && c <= r && r < s) }'
   # the onion service helper runs as root after the builds, whose last step resets the build user
   script_section "ON / INSTALL" | awk '/update_webui \|\|/ { w = NR } /tor.onion-service.sh/ { t = NR } END { exit !(w && t && w < t) }'
   script_function reset_build_user | grep -q '/var/cache/raspiblitz'
+}
+
+@test "a Password B change renews the jam2 web access" {
+  grep -q -F 'if ! sudo /home/admin/config.scripts/bonus.jam2.sh refresh-auth; then' \
+    "${BATS_TEST_DIRNAME}/../home.admin/config.scripts/blitz.passwords.sh"
+  script_section "REFRESH-AUTH" | grep -q -x '  refresh_basic_auth || fail "Could not renew the jam2 basic auth."'
 }
 
 @test "the build user's processes are frozen before its jobs go and killed after" {
@@ -429,6 +456,8 @@ make_backends() {
   [ "$(sed -n 1p "${log}")" = "pkill -STOP -u jam2" ]
   [ "$(sed -n 2p "${log}")" = "find /var/spool/cron -xdev -user jam2 -type f -delete" ]
   [ "$(sed -n 3p "${log}")" = "pkill -KILL -u jam2" ]
+  # a parent stopped along with its child is resumed to reap it
+  script_function stop_build_user | grep -q -F 'kill -CONT "${parent}"'
   # the jobs are removed again once no process is left
   [ "$(tail -n 1 "${log}")" = "find /var/spool/cron -xdev -user jam2 -type f -delete" ]
 }
