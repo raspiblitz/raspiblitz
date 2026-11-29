@@ -170,7 +170,7 @@ script_function() {
   done
   [ ! -s "${log}" ]
   # positive control: the stubs do reach pkill when the cleanup runs
-  run env PATH="${stubs}:${PATH}" bash -c "$(script_function stop_build_user_processes); BUILD_USER=jam2; stop_build_user_processes"
+  run env PATH="${stubs}:${PATH}" bash -c "$(script_function remove_build_user_jobs); $(script_function stop_build_user_processes); BUILD_USER=jam2; stop_build_user_processes"
   [ -s "${log}" ]
 }
 
@@ -242,6 +242,8 @@ $(script_function write_metadata)
 $(script_function activate_link)
 $(script_function restart_services)
 $(script_function rollback_backend)
+$(script_function prune_builds)
+$(script_function start_or_roll_back)
 API_SERVICE=jam2-api OBWATCH_SERVICE=jam2-obwatch API_PORT=28185 OBWATCH_PORT=62611
 INSTALL_ROOT="${BATS_TEST_TMPDIR}/opt" META_DIR="${BATS_TEST_TMPDIR}/opt/meta"
 BACKEND_LINK="${BATS_TEST_TMPDIR}/opt/backend" START_TIMEOUT=2
@@ -287,23 +289,165 @@ EOF
   [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${old}" ]
 }
 
-@test "on and update roll the backend back when the restarted services do not answer" {
-  local section
-  for section in "ON / INSTALL" "UPDATE"; do
-    awk -v section="# ${section}" '
-      /^# [A-Z][A-Z \/-]+$/ { inside = ($0 == section) }
-      inside && /restart_services; then$/ { restart = NR }
-      inside && restart && /rollback_backend "\$\{previous_backend\}" "\$\{previous_release\}"/ { rollback = NR }
-      inside && rollback && /^[[:space:]]*fail / { failed = 1 }
-      END { exit !(restart && rollback && failed) }' "${SCRIPT}"
-  done
+# Sets OLD and NEW backend dirs with the link on NEW and the old release in the metadata.
+make_backends() {
+  OLD="${BATS_TEST_TMPDIR}/opt/backend-$(printf 'a%.0s' {1..40})-1"
+  NEW="${BATS_TEST_TMPDIR}/opt/backend-$(printf 'b%.0s' {1..40})-2"
+  mkdir -p "${OLD}" "${NEW}" "${BATS_TEST_TMPDIR}/opt/meta"
+  ln -sfn "${NEW}" "${BATS_TEST_TMPDIR}/opt/backend"
+  OLD_RELEASE="0.41.0 $(printf 'a%.0s' {1..40})"
+}
+
+@test "start_or_roll_back keeps a build that answers" {
+  make_backends
+  run bash -c "$(load_start_helpers)
+    curl() { printf 200; }
+    start_or_roll_back '${OLD}' '${OLD_RELEASE}'"
+  [ "${status}" -eq 0 ]
+  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${NEW}" ]
+  [ -d "${NEW}" ] && [ -d "${OLD}" ]
+}
+
+@test "start_or_roll_back switches back to the previous build and prunes the failed one" {
+  make_backends
+  run bash -c "$(load_start_helpers)
+    curl() { case \"\$(readlink \"\${BACKEND_LINK}\")\" in *-aaaa*) printf 200 ;; *) printf 000 ;; esac; }
+    start_or_roll_back '${OLD}' '${OLD_RELEASE}'"
+  [ "${status}" -eq 1 ]
+  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${OLD}" ]
+  [ ! -e "${NEW}" ]
+  [ "$(cat "${BATS_TEST_TMPDIR}/opt/meta/backend.release")" = "${OLD_RELEASE}" ]
+}
+
+@test "start_or_roll_back without a previous build fails and keeps the new one" {
+  make_backends
+  run bash -c "$(load_start_helpers)
+    curl() { printf 000; }
+    start_or_roll_back '' ''"
+  [ "${status}" -eq 1 ]
+  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${NEW}" ]
+  [ -d "${NEW}" ]
+  [ -z "$(grep 'does not start either' <<<"${output}")" ]
+}
+
+@test "restart_services needs a successful restart and both units active" {
+  run bash -c "$(load_start_helpers)
+    curl() { printf 200; }
+    systemctl() { [ \"\$1\" = restart ] && return 1; return 0; }
+    restart_services"
+  [ "${status}" -eq 1 ]
+  run bash -c "$(load_start_helpers)
+    curl() { printf 200; }
+    systemctl() { [ \"\$1\" = is-active ] && [ \"\$3\" = jam2-obwatch ] && return 3; return 0; }
+    restart_services"
+  [ "${status}" -eq 1 ]
+}
+
+@test "rollback_backend restarts the services and refuses a missing build" {
+  make_backends
+  local calls="${BATS_TEST_TMPDIR}/systemctl.calls"
+  run bash -c "$(load_start_helpers)
+    curl() { printf 200; }
+    systemctl() { echo \"\$*\" >> '${calls}'; return 0; }
+    rollback_backend '${OLD}' '${OLD_RELEASE}'"
+  [ "${status}" -eq 0 ]
+  grep -q -x 'restart jam2-obwatch jam2-api' "${calls}"
+  rm -rf "${OLD}"
+  ln -sfn "${NEW}" "${BATS_TEST_TMPDIR}/opt/backend"
+  run bash -c "$(load_start_helpers)
+    curl() { printf 200; }
+    rollback_backend '${OLD}' '${OLD_RELEASE}'"
+  [ "${status}" -eq 1 ]
+  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${NEW}" ]
+}
+
+# Prints the body of one top-level action section of the script, such as "ON / INSTALL".
+script_section() {
+  awk -v section="# $1" '/^# [A-Z][A-Z \/-]+$/ { inside = ($0 == section) } inside' "${SCRIPT}"
+}
+
+@test "on, update and refresh-auth check that the services answer" {
+  local on update refresh
+  on=$(script_section "ON / INSTALL")
+  update=$(script_section "UPDATE")
+  refresh=$(script_section "REFRESH-AUTH")
+  grep -q -x '    if ! start_or_roll_back "${previous_backend}" "${previous_release}"; then' <<<"${on}"
+  grep -q -x '      elif ! start_or_roll_back "${previous_backend}" "${previous_release}"; then' <<<"${update}"
+  grep -q -x '        systemctl try-restart "${OBWATCH_SERVICE}" "${API_SERVICE}"' <<<"${update}"
+  grep -q -x '    restart_services || fail "The jam2 services did not restart."' <<<"${refresh}"
+  [ -z "$(grep -E '^[[:space:]]*systemctl restart ' <<<"${on}${update}")" ]
+  # a failed nginx config must not leave enabled services behind
+  awk '/install_nginx_config \|\|/ { n = NR } /install_units \|\|/ { u = NR } END { exit !(n && u && n < u) }' <<<"${on}"
+}
+
+@test "builds start from a reset build user and exits and off reset it too" {
+  [ "$(script_function new_build_workdir | sed -n 2p)" = "  reset_build_user_state || return 1" ]
+  script_function cleanup | grep -q -x '  reset_build_user_state'
+  [ "$(script_function seal_dir | sed -n 3p)" = '  check_build_links "${dir}" || return 1' ]
+  script_section "OFF / UNINSTALL" | awk '/reset_build_user_state/ { r = NR } /userdel / { u = NR } END { exit !(r && u && r < u) }'
+  [ "$(dirname "$(script_value LOCK_FILE)")" = "/run" ]
+}
+
+@test "the build user's jobs go before its processes are killed" {
+  local stubs="${BATS_TEST_TMPDIR}/bin" log="${BATS_TEST_TMPDIR}/order.log"
+  mkdir -p "${stubs}"
+  printf '#!/bin/bash\nif [ "$1" = "-u" ]; then echo 999; exit 0; fi\nexec /usr/bin/id "$@"\n' > "${stubs}/id"
+  printf '#!/bin/bash\necho "crontab $*" >> "%s"\n' "${log}" > "${stubs}/crontab"
+  printf '#!/bin/bash\n[ -n "$(grep pkill "%s" 2>/dev/null)" ] && exit 1\nexit 0\n' "${log}" > "${stubs}/pgrep"
+  printf '#!/bin/bash\necho "pkill $*" >> "%s"\n' "${log}" > "${stubs}/pkill"
+  chmod +x "${stubs}"/*
+  run env PATH="${stubs}:${PATH}" bash -c "
+    $(script_function remove_build_user_jobs)
+    $(script_function stop_build_user_processes)
+    sleep() { :; }
+    BUILD_USER=jam2
+    stop_build_user_processes"
+  [ "${status}" -eq 0 ]
+  [ "$(sed -n 1p "${log}")" = "crontab -r -u jam2" ]
+  [ "$(sed -n 2p "${log}")" = "pkill -KILL -u jam2" ]
+}
+
+@test "build user commands get a private temp dir and no global git config" {
+  run bash -c "
+    $(script_function as_build_user)
+    sudo() { shift 3; \"\$@\"; }
+    BUILD_USER=jam2 BUILD_HOME='${BATS_TEST_TMPDIR}'
+    as_build_user env"
+  [ "${status}" -eq 0 ]
+  grep -q -x "TMPDIR=${BATS_TEST_TMPDIR}" <<<"${output}"
+  grep -q -x "HOME=${BATS_TEST_TMPDIR}" <<<"${output}"
+  grep -q -x 'GIT_CONFIG_GLOBAL=/dev/null' <<<"${output}"
+  grep -q -x 'GIT_CONFIG_NOSYSTEM=1' <<<"${output}"
+}
+
+@test "sync_jam2_backend updates jam2 as admin and only advises as the app user" {
+  local jmng="${BATS_TEST_DIRNAME}/../home.admin/config.scripts/bonus.joinmarket-ng.sh" fn
+  fn=$(awk '/^  sync_jam2_backend\(\) \{$/ { c = 1 } c { print } c && /^  }$/ { exit }' "${jmng}")
+  [ -n "${fn}" ]
+  run bash -c "${fn}
+    sudo() { echo \"SUDO \$*\"; }
+    id() { echo admin; }
+    jam2=on USER_JM=joinmarketng sync_jam2_backend"
+  grep -q -x 'SUDO /home/admin/config.scripts/bonus.jam2.sh update backend' <<<"${output}"
+  run bash -c "${fn}
+    sudo() { echo \"SUDO \$*\"; }
+    id() { echo joinmarketng; }
+    jam2=on USER_JM=joinmarketng sync_jam2_backend"
+  [ -z "$(grep SUDO <<<"${output}")" ]
+  grep -q 'bonus.jam2.sh update backend' <<<"${output}"
+  run bash -c "${fn}
+    sudo() { echo \"SUDO \$*\"; }
+    id() { echo admin; }
+    jam2=off USER_JM=joinmarketng sync_jam2_backend"
+  [ -z "${output}" ]
 }
 
 @test "a build may only link inside itself or to the system Python" {
   local dir="${BATS_TEST_TMPDIR}/backend-x"
   mkdir -p "${dir}/bin" "${dir}/lib/site"
   ln -s lib "${dir}/lib64"
-  ln -s "$(command -v python3)" "${dir}/bin/python3"
+  ln -s /usr/bin/python3 "${dir}/bin/python3"
+  ln -s python3 "${dir}/bin/python3.11"
   ln -s python3 "${dir}/bin/python"
   echo x > "${dir}/lib/site/mod.py"
   run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
@@ -314,6 +458,20 @@ EOF
   [ "${status}" -eq 1 ]
   rm "${dir}/lib/site/evil.py"
   ln "${dir}/lib/site/mod.py" "${dir}/lib/site/hard.py"
+  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
+  [ "${status}" -eq 1 ]
+  rm "${dir}/lib/site/hard.py"
+  # a hop through a directory the build user can write, even when it leads back inside
+  ln -s "${dir}/lib/site/mod.py" "${BATS_TEST_TMPDIR}/hop"
+  ln -s "${BATS_TEST_TMPDIR}/hop" "${dir}/lib/site/via-hop.py"
+  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
+  [ "${status}" -eq 1 ]
+  rm "${dir}/lib/site/via-hop.py"
+  ln -s ../../../escape "${dir}/lib/site/up.py"
+  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
+  [ "${status}" -eq 1 ]
+  rm "${dir}/lib/site/up.py"
+  ln -s /usr/local/bin/python3 "${dir}/bin/python-local"
   run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
   [ "${status}" -eq 1 ]
 }
@@ -388,4 +546,35 @@ run_verify() {
   run_verify v2.0.0-beta.9 "${COMMIT}"
   [ "${status}" -eq 1 ]
   rm -rf "${KEYS}"
+}
+
+@test "reset_build_user_state leaves an empty build home" {
+  local home="${BATS_TEST_TMPDIR}/jam2home"
+  mkdir -p "${home}/.config/git" "${home}/build.x"
+  printf '[gpg]\n\tprogram = /bin/true\n' > "${home}/.gitconfig"
+  run bash -c "
+    $(script_function reset_build_user_state)
+    id() { return 0; }
+    stop_build_user_processes() { return 0; }
+    find() { :; }
+    install() { mkdir -m 0700 \"\${@: -1}\"; }
+    BUILD_USER=jam2 BUILD_HOME='${home}'
+    reset_build_user_state"
+  [ "${status}" -eq 0 ]
+  [ -d "${home}" ]
+  [ -z "$(ls -A "${home}")" ]
+  # a symlinked home is refused, not followed
+  rm -rf "${home}"
+  mkdir -p "${BATS_TEST_TMPDIR}/elsewhere"
+  touch "${BATS_TEST_TMPDIR}/elsewhere/keep"
+  ln -s "${BATS_TEST_TMPDIR}/elsewhere" "${home}"
+  run bash -c "
+    $(script_function reset_build_user_state)
+    id() { return 0; }
+    stop_build_user_processes() { return 0; }
+    find() { :; }
+    BUILD_USER=jam2 BUILD_HOME='${home}'
+    reset_build_user_state"
+  [ "${status}" -eq 1 ]
+  [ -e "${BATS_TEST_TMPDIR}/elsewhere/keep" ]
 }

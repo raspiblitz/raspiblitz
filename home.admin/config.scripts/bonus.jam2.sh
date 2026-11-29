@@ -164,7 +164,7 @@ WORKDIRS=()
 PENDING_DIRS=()
 cleanup() {
   local dir
-  stop_build_user_processes
+  reset_build_user_state
   for dir in "${WORKDIRS[@]}" "${PENDING_DIRS[@]}"; do
     if [ -n "${dir}" ] && [ -d "${dir}" ] && [ ! -L "${dir}" ]; then
       rm -rf --one-file-system -- "${dir}"
@@ -206,16 +206,10 @@ as_jmng_user() {
     /bin/bash -c 'cd "${HOME}" || exit 1; exec "$@"' jam2-run "$@"
 }
 
-# Removes everything an earlier build could have left behind for a later one (processes, cron/at jobs, home, temp files).
+# Removes everything a build could leave behind for later (jobs, processes, temp files, home); also runs at exit.
 reset_build_user_state() {
+  id -u "${BUILD_USER}" >/dev/null 2>&1 || return 0
   stop_build_user_processes || return 1
-  if command -v crontab >/dev/null 2>&1; then
-    crontab -r -u "${BUILD_USER}" >/dev/null 2>&1
-  fi
-  rm -f "/var/spool/cron/crontabs/${BUILD_USER}"
-  if [ -d /var/spool/cron/atjobs ]; then
-    find /var/spool/cron/atjobs -xdev -user "${BUILD_USER}" -type f -delete 2>/dev/null
-  fi
   find /tmp /var/tmp /dev/shm /run/lock -xdev -user "${BUILD_USER}" -delete 2>/dev/null
   if [ -L "${BUILD_HOME}" ]; then
     return 1
@@ -235,12 +229,23 @@ new_build_workdir() {
   WORKDIRS+=("${NEW_WORKDIR}")
 }
 
-# Build steps run third-party code as the build user. Nothing it started may
-# outlive the step that root hands off: kill all its processes before root
-# copies or seals build output, and on exit.
+# Removes cron and at jobs of the build user, so nothing restarts its code after a kill.
+remove_build_user_jobs() {
+  if command -v crontab >/dev/null 2>&1; then
+    crontab -r -u "${BUILD_USER}" >/dev/null 2>&1
+  fi
+  rm -f "/var/spool/cron/crontabs/${BUILD_USER}"
+  if [ -d /var/spool/cron/atjobs ]; then
+    find /var/spool/cron/atjobs -xdev -user "${BUILD_USER}" -type f -delete 2>/dev/null
+  fi
+  return 0
+}
+
+# Removes the build user's jobs and kills its processes before root copies or seals build output, and on exit.
 stop_build_user_processes() {
   local _
   id -u "${BUILD_USER}" >/dev/null 2>&1 || return 0
+  remove_build_user_jobs
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     if ! pgrep -u "${BUILD_USER}" >/dev/null 2>&1; then
       return 0
@@ -273,7 +278,7 @@ check_platform() {
   if ! node_arch >/dev/null; then
     fail "Unsupported architecture $(uname -m). jam2 needs aarch64 or x86_64."
   fi
-  if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+  if ! /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
     fail "jam2 needs Python 3.11 or newer."
   fi
   for dir in /opt /home; do
@@ -332,18 +337,19 @@ stage_dir() {
   install -d -o "$2" -g "$2" -m 0755 "${dir}"
 }
 
-# Fails when DIR holds a symlink that leaves DIR (other than to the system Python) or a hardlinked file.
+# Fails on hardlinks or on a symlink whose own target leaves DIR (each hop, not the chain end); the system Python is allowed.
 check_build_links() {
-  local dir="$1" python_real link target
-  python_real=$(readlink -f "$(command -v python3)") || return 1
+  local dir="$1" link target resolved
   while IFS= read -r -d '' link; do
-    target=$(readlink -f "${link}")
+    target=$(readlink "${link}")
     case "${target}" in
+      /usr/bin/python3 | /usr/bin/python3.[0-9] | /usr/bin/python3.[0-9][0-9]) continue ;;
+      /*) resolved="${target}" ;;
+      *) resolved=$(realpath -m -s "$(dirname "${link}")/${target}") ;;
+    esac
+    case "${resolved}" in
       "${dir}"/*) continue ;;
     esac
-    if [ -n "${target}" ] && [ "${target}" = "${python_real}" ]; then
-      continue
-    fi
     echo "# FAIL: ${link} points outside the build."
     return 1
   done < <(find "${dir}" -type l -print0)
@@ -555,7 +561,7 @@ build_backend() {
   stage_dir "${target}" "${BUILD_USER}" || return 1
 
   echo "# Creating the jam2 backend venv ..."
-  if ! as_build_user python3 -m venv "${target}"; then
+  if ! as_build_user /usr/bin/python3 -m venv "${target}"; then
     echo "# FAIL: Could not create the backend venv."
     return 1
   fi
@@ -949,8 +955,23 @@ rollback_backend() {
   fi
   echo "# Switching back to the previous backend ${previous} ..."
   activate_link "${BACKEND_LINK}" "${previous}" || return 1
-  write_metadata "${release%% *}" "${release#* }" || return 1
+  write_metadata "${release%% *}" "${release#* }" || echo "# WARNING: Could not restore the backend metadata."
   restart_services
+}
+
+# Starts the services; on failure switches back to PREVIOUS (when set and different) and prunes the failed build.
+start_or_roll_back() {
+  local previous="$1" release="$2"
+  if restart_services; then
+    return 0
+  fi
+  if [ -n "${previous}" ] && [ "${previous}" != "$(readlink "${BACKEND_LINK}")" ]; then
+    if ! rollback_backend "${previous}" "${release}"; then
+      echo "# WARNING: The previous backend does not start either."
+    fi
+    prune_builds backend "${BACKEND_LINK}"
+  fi
+  return 1
 }
 
 remove_nginx_config() {
@@ -1063,8 +1084,12 @@ if [ "$1" = "refresh-auth" ]; then
   # Both services read the Bitcoin RPC cookie at start. Restarting jmwalletd
   # locks an open wallet in Jam.
   echo "# Restarting jam2 services to pick up the new RPC password ..."
-  systemctl try-restart "${OBWATCH_SERVICE}" "${API_SERVICE}" \
-    || fail "Could not restart the jam2 services."
+  if [ "${state}" = "ready" ]; then
+    restart_services || fail "The jam2 services did not restart."
+  else
+    systemctl try-restart "${OBWATCH_SERVICE}" "${API_SERVICE}" \
+      || fail "Could not restart the jam2 services."
+  fi
   echo "result='OK'"
   exit 0
 fi
@@ -1132,14 +1157,8 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
   source "${RASPIBLITZ_INFO}"
   if [ "${state}" = "ready" ]; then
     echo "# Starting the jam2 services"
-    if ! restart_services; then
-      # A reinstall on a new JoinMarket-NG release falls back to the backend that ran before.
-      if [ -n "${previous_backend}" ] && [ "${previous_backend}" != "$(readlink "${BACKEND_LINK}")" ]; then
-        rollback_backend "${previous_backend}" "${previous_release}" \
-          || echo "# WARNING: The previous backend does not start either."
-        prune_builds backend "${BACKEND_LINK}"
-      fi
-      fail "The jam2 services did not start."
+    if ! start_or_roll_back "${previous_backend}" "${previous_release}"; then
+      fail "jam2 is installed, but its services did not start. Check the logs, then run 'on' again or 'off'."
     fi
   else
     echo "# jam2 services are enabled and start with the system."
@@ -1198,10 +1217,9 @@ if [ "$1" = "update" ]; then
       # Units may change with the integration, rewrite them before restart.
       install_units || fail "Could not install the jam2 services."
       echo "# Restarting jam2 services on the new backend ..."
-      if [ "${state}" = "ready" ] && ! restart_services; then
-        rollback_backend "${previous_backend}" "${previous_release}" \
-          || echo "# WARNING: The previous backend does not start either."
-        prune_builds backend "${BACKEND_LINK}"
+      if [ "${state}" != "ready" ]; then
+        systemctl try-restart "${OBWATCH_SERVICE}" "${API_SERVICE}"
+      elif ! start_or_roll_back "${previous_backend}" "${previous_release}"; then
         fail "The new backend did not start."
       fi
       prune_builds backend "${BACKEND_LINK}"
@@ -1254,11 +1272,13 @@ if [ "$1" = "0" ] || [ "$1" = "off" ] || [ "$1" = "uninstall" ]; then
 
   # rm -rf on a symlink removes only the link.
   rm -rf --one-file-system -- "${INSTALL_ROOT}"
-  if id -u "${BUILD_USER}" >/dev/null 2>&1; then
-    userdel -r "${BUILD_USER}" 2>/dev/null || userdel "${BUILD_USER}"
-  fi
-
   /home/admin/config.scripts/blitz.conf.sh set "${CONFIGKEY}" "off" "${RASPIBLITZ_CONF}"
+  if id -u "${BUILD_USER}" >/dev/null 2>&1; then
+    reset_build_user_state
+    if ! userdel -r "${BUILD_USER}" 2>/dev/null && ! userdel "${BUILD_USER}"; then
+      fail "Could not remove the ${BUILD_USER} build user."
+    fi
+  fi
 
   echo "# OK, jam2 is removed."
   echo "# JoinMarket-NG wallets in ${JMNG_DATA_DIR} were kept."
