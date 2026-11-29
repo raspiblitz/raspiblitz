@@ -111,7 +111,7 @@ script_section() {
   done
   # once nothing of the build user runs, root removes whatever is at both names, writes them and seals them with the build
   script_function update_backend | awk '
-    /^  stop_build_user \|\| return 1$/ { st = NR }
+    /if ! stop_build_user \|\| ! chown root:root "\$\{target\}" \|\| ! chmod 0755 "\$\{target\}"; then/ { st = NR }
     $0 == "  rm -f \"${target}/jam2-features.json\" \"${target}/jam2-info.json\"" { r = NR }
     /> "\$\{target\}\/jam2-features.json"/ { f = NR } /> "\$\{target\}\/jam2-info.json"/ { i = NR }
     /\|\| ! seal_dir "\$\{target\}"; then/ { s = NR } /activate_link "\$\{BACKEND_LINK\}" "\$\{target\}"/ { a = NR }
@@ -236,7 +236,9 @@ script_section() {
     INSTALL_ROOT='${opt}' BACKEND_LINK='${opt}/backend' WEBUI_LINK='${opt}/webui' previous='${opt}/backend-0.44.1-b-2'
     cleanup"
   [ -d "${opt}/backend-0.44.1-b-2" ]
-  script_section "UPDATE" | grep -A4 -x '      elif ! start_new_backend "${previous}"; then' | grep -q -x '      previous=""'
+  script_section "UPDATE" | grep -A4 -x '      elif ! start_new_backend "${previous}"; then' | grep -q -x '        previous=""'
+  # only a passed start check lets the previous build go
+  [ "$(script_section "UPDATE" | grep -c 'previous=""')" -eq 1 ]
 }
 
 @test "active_build reads the version from the active build name" {
@@ -423,7 +425,7 @@ make_backends() {
 
 @test "root takes over a build only once nothing of the build user runs" {
   # backend: stopped before root writes the metadata and seals, reset after the import check and before the switch
-  script_function update_backend | awk '/^  stop_build_user \|\| return 1$/ { st = NR } /rm -f "\$\{target\}\/jam2-features.json"/ { m = NR }
+  script_function update_backend | awk '/if ! stop_build_user \|\| ! chown root:root/ { st = NR } /rm -f "\$\{target\}\/jam2-features.json"/ { m = NR }
     /PYTHONDONTWRITEBYTECODE=1/ { i = NR } /^  reset_build_user && activate_link/ { r = NR }
     END { exit !(st && m && i && r && st < m && m < i && i < r) }'
   # UI: the build user copies its output, then it is reset before the checks and the seal

@@ -353,7 +353,10 @@ update_backend() {
   fi
   # precompiled, so the read-only venv never writes bytecode
   as_build_user "${target}/bin/python" -I -m compileall -q "${target}/lib" >/dev/null
-  stop_build_user || return 1
+  # root-owned first, so no setuid leftover of the build can add entries next to the metadata
+  if ! stop_build_user || ! chown root:root "${target}" || ! chmod 0755 "${target}"; then
+    return 1
+  fi
   # the runtime metadata for Jam switches with the backend; rm -f first, so root never writes through a planted link
   rm -f "${target}/jam2-features.json" "${target}/jam2-info.json"
   if ! printf '{"features":{"logs":true}}\n' > "${target}/jam2-features.json" \
@@ -759,9 +762,10 @@ if [ "$1" = "update" ]; then
         systemctl try-restart "${OBWATCH_SERVICE}" "${API_SERVICE}"
       elif ! start_new_backend "${previous}"; then
         fail "The new backend did not start."
+      else
+        # started, so the previous build can go at exit
+        previous=""
       fi
-      # started, so the previous build can go at exit
-      previous=""
       echo "# Backend updated to JoinMarket-NG ${JMNG_VERSION}."
     fi
   fi
