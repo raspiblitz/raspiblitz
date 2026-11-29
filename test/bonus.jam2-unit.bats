@@ -675,7 +675,7 @@ nginx_helpers() {
   [ ! -e "${n}/sites-enabled/jam2_tor.conf" ]
 }
 
-# Runs install_nginx_config against a test nginx tree; INSTALL_FAILS names an asset whose install fails, NGINX_OK=0 rejects the config.
+# Runs install_nginx_config on a test tree; INSTALL_FAILS fails one asset, NGINX_OK=0 rejects the config, RELOAD_OK=0 fails the reload.
 run_install_nginx() {
   run bash -c "
     $(nginx_helpers)
@@ -684,7 +684,7 @@ run_install_nginx() {
     WORKDIRS=()
     install() { case \"\${@: -1}\" in *'${INSTALL_FAILS:-none}') return 1 ;; esac; command cp \"\${@: -2:1}\" \"\${@: -1}\"; }
     nginx() { [ '${NGINX_OK:-1}' = 1 ]; }
-    systemctl() { :; }
+    systemctl() { [ '${RELOAD_OK:-1}' = 1 ]; }
     install_nginx_config"
 }
 
@@ -702,6 +702,9 @@ run_install_nginx() {
   [ "${status}" -eq 1 ]
   [ ! -e "${n}/sites-enabled/jam2_tor.conf" ]
   NGINX_OK=0 run_install_nginx
+  [ "${status}" -eq 1 ]
+  [ "$(cat "${n}/sites-available/jam2_ssl.conf")" = old ]
+  RELOAD_OK=0 run_install_nginx
   [ "${status}" -eq 1 ]
   [ "$(cat "${n}/sites-available/jam2_ssl.conf")" = old ]
   # positive control: a good install replaces the old files and enables every site

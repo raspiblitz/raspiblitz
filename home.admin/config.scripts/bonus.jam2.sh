@@ -1078,7 +1078,7 @@ install_nginx_config() {
         || { failed=1; break; }
     done
   fi
-  if [ "${failed}" -ne 0 ] || ! nginx -t; then
+  if [ "${failed}" -ne 0 ] || ! nginx -t || ! systemctl reload nginx; then
     echo "# FAIL: The jam2 nginx config could not be installed, restoring the previous one."
     restore_nginx_config "${backup}"
     rm -rf "${backup}"
@@ -1086,7 +1086,6 @@ install_nginx_config() {
     return 1
   fi
   rm -rf "${backup}"
-  systemctl reload nginx
 }
 
 ##########################
