@@ -241,16 +241,22 @@ remove_build_user_jobs() {
   return 0
 }
 
-# Removes the build user's jobs and kills its processes before root copies or seals build output, and on exit.
+# Freezes the build user's processes, removes its jobs, kills them; done only when no job and no process is left.
 stop_build_user_processes() {
-  local _
+  local _ parent
   id -u "${BUILD_USER}" >/dev/null 2>&1 || return 0
-  remove_build_user_jobs
   for _ in 1 2 3 4 5 6 7 8 9 10; do
+    # stopped processes cannot install a new job between the removal and the kill
+    pkill -STOP -u "${BUILD_USER}" 2>/dev/null
+    remove_build_user_jobs
     if ! pgrep -u "${BUILD_USER}" >/dev/null 2>&1; then
       return 0
     fi
     pkill -KILL -u "${BUILD_USER}" 2>/dev/null
+    # a parent that stopped itself along with its child (sudo does) must run again to reap it
+    for parent in $(ps -o ppid= -u "${BUILD_USER}" 2>/dev/null); do
+      kill -CONT "${parent}" 2>/dev/null
+    done
     sleep 1
   done
   echo "# FAIL: Processes of the ${BUILD_USER} build user do not stop."
@@ -337,16 +343,31 @@ stage_dir() {
   install -d -o "$2" -g "$2" -m 0755 "${dir}"
 }
 
-# Fails on hardlinks or on a symlink whose own target leaves DIR (each hop, not the chain end); the system Python is allowed.
+# Fails on hardlinks and on symlinks that may leave DIR: only the system Python as absolute target, '..' only leading.
 check_build_links() {
-  local dir="$1" link target resolved
+  local dir="$1" link target rest resolved
   while IFS= read -r -d '' link; do
     target=$(readlink "${link}")
     case "${target}" in
       /usr/bin/python3 | /usr/bin/python3.[0-9] | /usr/bin/python3.[0-9][0-9]) continue ;;
-      /*) resolved="${target}" ;;
-      *) resolved=$(realpath -m -s "$(dirname "${link}")/${target}") ;;
+      /*)
+        echo "# FAIL: ${link} has an absolute target."
+        return 1
+        ;;
     esac
+    # a '..' after an in-tree symlink is applied by the kernel to that link's target, not lexically
+    rest="${target}"
+    while [ "${rest#../}" != "${rest}" ]; do
+      rest="${rest#../}"
+    done
+    [ "${rest}" = ".." ] && rest="."
+    case "/${rest}/" in
+      */../*)
+        echo "# FAIL: ${link} has '..' inside its target."
+        return 1
+        ;;
+    esac
+    resolved=$(realpath -m -s "$(dirname "${link}")/${target}")
     case "${resolved}" in
       "${dir}"/*) continue ;;
     esac

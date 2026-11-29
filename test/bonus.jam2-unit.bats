@@ -388,12 +388,12 @@ script_section() {
   [ "$(dirname "$(script_value LOCK_FILE)")" = "/run" ]
 }
 
-@test "the build user's jobs go before its processes are killed" {
+@test "the build user's processes are frozen before its jobs go and killed after" {
   local stubs="${BATS_TEST_TMPDIR}/bin" log="${BATS_TEST_TMPDIR}/order.log"
   mkdir -p "${stubs}"
   printf '#!/bin/bash\nif [ "$1" = "-u" ]; then echo 999; exit 0; fi\nexec /usr/bin/id "$@"\n' > "${stubs}/id"
   printf '#!/bin/bash\necho "crontab $*" >> "%s"\n' "${log}" > "${stubs}/crontab"
-  printf '#!/bin/bash\n[ -n "$(grep pkill "%s" 2>/dev/null)" ] && exit 1\nexit 0\n' "${log}" > "${stubs}/pgrep"
+  printf '#!/bin/bash\n[ -n "$(grep "pkill -KILL" "%s" 2>/dev/null)" ] && exit 1\nexit 0\n' "${log}" > "${stubs}/pgrep"
   printf '#!/bin/bash\necho "pkill $*" >> "%s"\n' "${log}" > "${stubs}/pkill"
   chmod +x "${stubs}"/*
   run env PATH="${stubs}:${PATH}" bash -c "
@@ -403,8 +403,11 @@ script_section() {
     BUILD_USER=jam2
     stop_build_user_processes"
   [ "${status}" -eq 0 ]
-  [ "$(sed -n 1p "${log}")" = "crontab -r -u jam2" ]
-  [ "$(sed -n 2p "${log}")" = "pkill -KILL -u jam2" ]
+  [ "$(sed -n 1p "${log}")" = "pkill -STOP -u jam2" ]
+  [ "$(sed -n 2p "${log}")" = "crontab -r -u jam2" ]
+  [ "$(sed -n 3p "${log}")" = "pkill -KILL -u jam2" ]
+  # the jobs are removed again once no process is left
+  [ "$(tail -n 1 "${log}")" = "crontab -r -u jam2" ]
 }
 
 @test "build user commands get a private temp dir and no global git config" {
@@ -474,6 +477,22 @@ script_section() {
   ln -s /usr/local/bin/python3 "${dir}/bin/python-local"
   run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
   [ "${status}" -eq 1 ]
+  rm "${dir}/bin/python-local"
+  # an absolute target that climbs out with '..'
+  ln -s "${dir}/lib/../../../../etc/passwd" "${dir}/lib/site/abs.py"
+  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
+  [ "${status}" -eq 1 ]
+  rm "${dir}/lib/site/abs.py"
+  # '..' after an in-tree link: lexically inside, but the kernel resolves it outside
+  ln -s .. "${dir}/lib/site/s"
+  ln -s s/../../../etc/passwd "${dir}/lib/site/chain.py"
+  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
+  [ "${status}" -eq 1 ]
+  rm "${dir}/lib/site/chain.py" "${dir}/lib/site/s"
+  # leading '..' that stays inside is fine
+  ln -s ../site/mod.py "${dir}/lib/site/up-ok.py"
+  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
+  [ "${status}" -eq 0 ]
 }
 
 # Creates a throwaway signer key pair and a repo with a tag; prints nothing, sets globals.
