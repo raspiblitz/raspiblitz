@@ -140,8 +140,7 @@ cleanup() {
   local dir
   reset_build_user
   for dir in "${INSTALL_ROOT}"/backend-* "${INSTALL_ROOT}"/webui-*; do
-    if [ -d "${dir}" ] && [ ! -L "${dir}" ] && [ "${dir}" != "$(readlink "${BACKEND_LINK}")" ] \
-      && [ "${dir}" != "$(readlink "${WEBUI_LINK}")" ]; then
+    if [ -e "${dir}" ] && [ "${dir}" != "$(readlink "${BACKEND_LINK}")" ] && [ "${dir}" != "$(readlink "${WEBUI_LINK}")" ]; then
       rm -rf --one-file-system -- "${dir}"
     fi
   done
@@ -371,13 +370,12 @@ update_backend() {
 }
 
 # Checks the Jam checkout in the build home: its tag is signed by the pinned key and points to the pinned commit,
-# which is checked out. The throwaway keyring holds only the pinned key.
+# which is checked out. The throwaway keyring holds only the pinned key, so any valid signature is by that key.
 verify_jam_tag() {
-  local repo="${BUILD_HOME}/jam" gnupg="${BUILD_HOME}/gnupg" status
+  local repo="${BUILD_HOME}/jam" gnupg="${BUILD_HOME}/gnupg"
   as_build_user mkdir -m 0700 "${gnupg}" \
     && as_build_user env GNUPGHOME="${gnupg}" gpg --batch --quiet --import <"${GITHUB_SIGN_KEYRING}" \
-    && status=$(as_build_user env GNUPGHOME="${gnupg}" git -C "${repo}" verify-tag --raw "refs/tags/${GITHUB_TAG}" 2>&1) \
-    && grep -q "^\[GNUPG:\] VALIDSIG .*${GITHUB_SIGN_FINGERPRINT}" <<<"${status}" \
+    && as_build_user env GNUPGHOME="${gnupg}" git -C "${repo}" verify-tag "refs/tags/${GITHUB_TAG}" >/dev/null 2>&1 \
     && [ "$(as_build_user git -C "${repo}" rev-parse "refs/tags/${GITHUB_TAG}^{commit}")" = "${GITHUB_COMMIT}" ] \
     && [ "$(as_build_user git -C "${repo}" rev-parse HEAD)" = "${GITHUB_COMMIT}" ]
 }

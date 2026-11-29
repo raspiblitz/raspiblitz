@@ -157,6 +157,8 @@ script_section() {
   grep -q -- '--no-index --no-deps --no-build-isolation' "${SCRIPT}"
   grep -q -- 'npm ci --ignore-scripts' "${SCRIPT}"
   grep -q -- 'as_build_user cp -R "${repo}/dist/." "${target}/"' "${SCRIPT}"
+  # only plain files and directories of the UI build are published
+  script_function update_webui | grep -q -F '[ -n "$(find "${target}" ! -type f ! -type d -print -quit)" ]' 
 }
 
 @test "switching JoinMarket-NG off switches jam2 off first" {
@@ -215,6 +217,7 @@ script_section() {
   [ ! -e "${opt}/backend-0.44.1-b-2" ] && [ ! -e "${opt}/webui-2.0.0-1" ]
   # a symlink is never followed
   [ -e "${BATS_TEST_TMPDIR}/keep/file" ]
+  [ ! -e "${opt}/backend-link-9" ]
 }
 
 @test "active_build reads the version from the active build name" {
@@ -560,6 +563,10 @@ run_verify() {
   [ "${status}" -eq 1 ]
   run_verify v2.0.0-beta.9 "${COMMIT}"
   [ "${status}" -eq 0 ]
+  # the pinned, signed tag while another commit is checked out
+  git -C "${REPO}" checkout -q -
+  run_verify v2.0.0-beta.9 "${COMMIT}"
+  [ "${status}" -eq 1 ]
   rm -rf "${KEYS}"
 }
 
