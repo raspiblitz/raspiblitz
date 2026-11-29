@@ -1220,6 +1220,19 @@ fi
 
 if [ "$1" = "update" ]; then
 
+  # jam2 runs its own sealed backend copy; move it to the same signed release (unsigned 'main' keeps the current one).
+  sync_jam2_backend() {
+    # shellcheck disable=SC2154  # Assigned by raspiblitz.conf.
+    if [ "${jam2}" = "on" ]; then
+      if [ "$(id -un)" = "${USER_JM}" ]; then
+        echo "# jam2: to follow this release, run as admin:"
+        echo "#   sudo /home/admin/config.scripts/bonus.jam2.sh update backend"
+      elif ! sudo /home/admin/config.scripts/bonus.jam2.sh update backend; then
+        echo "# WARNING: jam2 stays on its previous backend."
+      fi
+    fi
+  }
+
   if [ "$(id -un)" = "${USER_JM}" ]; then
     if ! system_integration_is_current; then
       echo "# FAIL: JoinMarket-NG system integration is outdated."
@@ -1367,6 +1380,8 @@ if [ "$1" = "update" ]; then
         exit 1
       fi
       echo "# Already on release ${UPDATE_TAG} at commit ${VERIFIED_COMMIT}, nothing to do."
+      # A failed or skipped jam2 sync of an earlier run can be repeated from here.
+      sync_jam2_backend
       exit 0
     fi
     if [ "${CURRENT_TAG}" = "${UPDATE_TAG}" ]; then
@@ -1472,17 +1487,7 @@ if [ "$1" = "update" ]; then
   cleanup_temporary_maker_environment
   echo "# ${APPID} updated to ${UPDATE_TAG} (commit: ${VERIFIED_COMMIT:-main})"
 
-  # jam2 runs its own sealed copy of the backend. Move it to the same signed
-  # release (it refuses unsigned 'main' installs and keeps its current one).
-  # shellcheck disable=SC2154  # Assigned by raspiblitz.conf.
-  if [ "${jam2}" = "on" ]; then
-    if [ "$(id -un)" = "${USER_JM}" ]; then
-      echo "# jam2: to follow this release, run as admin:"
-      echo "#   sudo /home/admin/config.scripts/bonus.jam2.sh update backend"
-    elif ! sudo /home/admin/config.scripts/bonus.jam2.sh update backend; then
-      echo "# WARNING: jam2 stays on its previous backend."
-    fi
-  fi
+  sync_jam2_backend
   exit 0
 fi
 

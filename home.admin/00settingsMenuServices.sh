@@ -642,6 +642,11 @@ fi
 # jam2 process choice (Jam v2 on JoinMarket-NG)
 choice="off"; check=$(echo "${CHOICES}" | grep -c "j2")
 if [ ${check} -eq 1 ]; then choice="on"; fi
+# Unchecking an installed JoinMarket-NG removes jam2 too, so do not reinstall both below.
+if [ "${choice}" = "on" ] && [ "${joinmarketNG}" = "on" ] && [ "$(echo "${CHOICES}" | grep -c "jn")" -eq 0 ]; then
+  echo "jam2 needs JoinMarket-NG, which is switched off."
+  choice="off"
+fi
 # reload: switching JoinMarket-NG off above also switches jam2 off
 source /mnt/hdd/app-data/raspiblitz.conf
 if [ ${#jam2} -eq 0 ]; then jam2="off"; fi

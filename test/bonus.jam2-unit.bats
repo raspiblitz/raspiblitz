@@ -127,7 +127,8 @@ script_function() {
   done
   grep -q -x "ReadWritePaths=/mnt/hdd/app-data/joinmarket-ng" <<<"${unit}"
   grep -q -x "ReadWritePaths=/mnt/disk_storage/app-data/joinmarket-ng" <<<"${unit}"
-  grep -q -- "jmwalletd serve --host 127.0.0.1 --port $(script_value API_PORT)$" <<<"${unit}"
+  # jmwalletd is a single-command CLI: a subcommand such as 'serve' makes it exit at once
+  grep -q -x "ExecStart=/opt/jam2/backend/bin/jmwalletd --host 127.0.0.1 --port $(script_value API_PORT)" <<<"${unit}"
   grep -q -x "Environment=\"ORDERBOOK_WATCHER__HTTP_HOST=127.0.0.1\"" <<<"${unit}"
   [ -z "$(grep '0\.0\.0\.0' <<<"${unit}")" ]
   [ -z "$(grep '^User=root' <<<"${unit}")" ]
@@ -148,4 +149,150 @@ script_function() {
     off && /bonus\.jam2\.sh off/ { jam2 = NR }
     off && /userdel -rf/ { userdel = NR }
     END { exit !(jam2 && userdel && jam2 < userdel) }' "${jmng}"
+}
+
+@test "status and menu runs never kill jam2 build processes" {
+  local stubs="${BATS_TEST_TMPDIR}/bin" log="${BATS_TEST_TMPDIR}/pkill.log"
+  mkdir -p "${stubs}"
+  # A build is running: id knows the build user and pgrep finds its processes until pkill ran.
+  printf '#!/bin/bash\nif [ "$1" = "-u" ] && [ "$2" = "jam2" ]; then echo 999; exit 0; fi\nexec /usr/bin/id "$@"\n' > "${stubs}/id"
+  printf '#!/bin/bash\n[ -s "%s" ] && exit 1\nexit 0\n' "${log}" > "${stubs}/pgrep"
+  printf '#!/bin/bash\necho "$*" >> "%s"\n' "${log}" > "${stubs}/pkill"
+  printf '#!/bin/bash\nexit 1\n' > "${stubs}/sudo"
+  printf '#!/bin/bash\nexit 3\n' > "${stubs}/systemctl"
+  chmod +x "${stubs}"/*
+  : > "${log}"
+  for action in status menu; do
+    run env PATH="${stubs}:${PATH}" bash "${SCRIPT}" "${action}"
+    [ "${status}" -eq 0 ]
+  done
+  [ ! -s "${log}" ]
+  # positive control: the stubs do reach pkill when the cleanup runs
+  run env PATH="${stubs}:${PATH}" bash -c "$(script_function stop_build_user_processes); BUILD_USER=jam2; stop_build_user_processes"
+  [ -s "${log}" ]
+}
+
+@test "the EXIT cleanup is armed only after the lock is held" {
+  local fn
+  fn=$(script_function acquire_lock)
+  awk '/flock -n 9/ { lock = NR } /trap cleanup EXIT/ { trap = NR } END { exit !(lock && trap && lock < trap) }' <<<"${fn}"
+  [ "$(grep -c 'trap cleanup EXIT' "${SCRIPT}")" -eq 1 ]
+}
+
+# Runs the JoinMarket-NG and jam2 blocks of the services menu and prints the sudo calls they make.
+run_services_menu_blocks() {
+  local choices="$1" jmng="$2" jam2="$3"
+  local menu="${BATS_TEST_DIRNAME}/../home.admin/00settingsMenuServices.sh"
+  local conf="${BATS_TEST_TMPDIR}/raspiblitz.conf" calls="${BATS_TEST_TMPDIR}/sudo.calls"
+  local block
+  printf 'joinmarketNG=%s\njam2=%s\nrunBehindTor=on\n' "${jmng}" "${jam2}" > "${conf}"
+  : > "${calls}"
+  block=$(sed -n '/^# JoinMarket-NG process choice$/,/^# Mempool process choice$/p' "${menu}" \
+    | sed "s#/mnt/hdd/app-data/raspiblitz.conf#${conf}#g")
+  [ -n "${block}" ]
+  CONF="${conf}" CALLS="${calls}" CHOICES="${choices}" joinmarketNG="${jmng}" jam2="${jam2}" \
+    runBehindTor=on bash -c '
+      whiptail() { :; }
+      # jm-ng off also switches jam2 off, like bonus.joinmarket-ng.sh does
+      sudo() {
+        echo "$*" >> "${CALLS}"
+        case "$*" in
+          *bonus.joinmarket-ng.sh\ off) printf "joinmarketNG=off\njam2=off\nrunBehindTor=on\n" > "${CONF}" ;;
+        esac
+        return 0
+      }
+      eval "$1"
+    ' menu "${block}" >/dev/null
+  cat "${calls}"
+}
+
+@test "services menu: unchecking JoinMarket-NG does not reinstall it through jam2" {
+  local calls
+  calls=$(run_services_menu_blocks '"j2"' on on)
+  grep -q 'bonus.joinmarket-ng.sh off$' <<<"${calls}"
+  [ -z "$(grep 'bonus.jam2.sh on$' <<<"${calls}")" ]
+  [ -z "$(grep 'bonus.joinmarket-ng.sh on$' <<<"${calls}")" ]
+}
+
+@test "services menu: checking only jam2 still installs it (and JoinMarket-NG with it)" {
+  local calls
+  calls=$(run_services_menu_blocks '"j2"' off off)
+  grep -q 'bonus.jam2.sh on$' <<<"${calls}"
+  [ -z "$(grep 'bonus.joinmarket-ng.sh off$' <<<"${calls}")" ]
+}
+
+@test "every successful JoinMarket-NG update exit syncs the jam2 backend" {
+  local jmng="${BATS_TEST_DIRNAME}/../home.admin/config.scripts/bonus.joinmarket-ng.sh"
+  awk '
+    /^if \[ "\$1" = "update" \]; then$/ { inside = 1; next }
+    inside && /^fi$/ { inside = 0 }
+    inside && /^  sync_jam2_backend\(\) \{$/ { defined = 1 }
+    inside && /^[[:space:]]*exit 0$/ { exits++; if (previous == "sync_jam2_backend") synced++ }
+    inside && !/^[[:space:]]*(#.*)?$/ { line = $0; sub(/^[[:space:]]+/, "", line); previous = line }
+    END { exit !(defined && exits >= 2 && exits == synced) }' "${jmng}"
+}
+
+# Loads the service start and rollback helpers with stubbed system commands.
+load_start_helpers() {
+  cat <<EOF
+$(script_function write_root_file)
+$(script_function write_metadata)
+$(script_function activate_link)
+$(script_function restart_services)
+$(script_function rollback_backend)
+API_SERVICE=jam2-api OBWATCH_SERVICE=jam2-obwatch API_PORT=28185 OBWATCH_PORT=62611
+INSTALL_ROOT="${BATS_TEST_TMPDIR}/opt" META_DIR="${BATS_TEST_TMPDIR}/opt/meta"
+BACKEND_LINK="${BATS_TEST_TMPDIR}/opt/backend" START_TIMEOUT=2
+PENDING_DIRS=()
+chown() { :; }
+systemctl() { return 0; }
+sleep() { command sleep 0.2; }
+EOF
+}
+
+@test "restart_services fails when a service never answers" {
+  run bash -c "$(load_start_helpers)
+    curl() { printf 000; }
+    restart_services"
+  [ "${status}" -eq 1 ]
+  grep -q 'journalctl -u jam2-api' <<<"${output}"
+  run bash -c "$(load_start_helpers)
+    curl() { case \"\$*\" in *:62611/*) printf 000 ;; *) printf 200 ;; esac; }
+    restart_services"
+  [ "${status}" -eq 1 ]
+  run bash -c "$(load_start_helpers)
+    curl() { printf 200; }
+    restart_services"
+  [ "${status}" -eq 0 ]
+}
+
+@test "rollback_backend restores the previous backend and its release" {
+  local old="${BATS_TEST_TMPDIR}/opt/backend-$(printf 'a%.0s' {1..40})-1"
+  local new="${BATS_TEST_TMPDIR}/opt/backend-$(printf 'b%.0s' {1..40})-2"
+  mkdir -p "${old}" "${new}" "${BATS_TEST_TMPDIR}/opt/meta"
+  ln -s "${new}" "${BATS_TEST_TMPDIR}/opt/backend"
+  run bash -c "$(load_start_helpers)
+    curl() { printf 200; }
+    rollback_backend '${old}' '0.41.0 $(printf 'a%.0s' {1..40})'"
+  [ "${status}" -eq 0 ]
+  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${old}" ]
+  [ "$(cat "${BATS_TEST_TMPDIR}/opt/meta/backend.release")" = "0.41.0 $(printf 'a%.0s' {1..40})" ]
+  # anything that is not a backend build under INSTALL_ROOT is refused
+  run bash -c "$(load_start_helpers)
+    curl() { printf 200; }
+    rollback_backend /tmp '0.41.0 $(printf 'a%.0s' {1..40})'"
+  [ "${status}" -eq 1 ]
+  [ "$(readlink "${BATS_TEST_TMPDIR}/opt/backend")" = "${old}" ]
+}
+
+@test "on and update roll the backend back when the restarted services do not answer" {
+  local section
+  for section in "ON / INSTALL" "UPDATE"; do
+    awk -v section="# ${section}" '
+      /^# [A-Z][A-Z \/-]+$/ { inside = ($0 == section) }
+      inside && /restart_services; then$/ { restart = NR }
+      inside && restart && /rollback_backend "\$\{previous_backend\}" "\$\{previous_release\}"/ { rollback = NR }
+      inside && rollback && /^[[:space:]]*fail / { failed = 1 }
+      END { exit !(restart && rollback && failed) }' "${SCRIPT}"
+  done
 }

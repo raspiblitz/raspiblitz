@@ -93,6 +93,8 @@ BITCOIN_CONFIG="/mnt/hdd/app-data/bitcoin/bitcoin.conf"
 RASPIBLITZ_INFO="/home/admin/raspiblitz.info"
 RASPIBLITZ_CONF="/mnt/hdd/app-data/raspiblitz.conf"
 LOCK_FILE="/run/lock/jam2.lock"
+# Seconds the services get to answer after a restart
+START_TIMEOUT=180
 # 3 GiB free on /opt and /home for the build
 MIN_FREE_KB=$((3 * 1024 * 1024))
 
@@ -168,7 +170,6 @@ cleanup() {
     fi
   done
 }
-trap cleanup EXIT
 
 fail() {
   echo "# FAIL: $*"
@@ -176,11 +177,13 @@ fail() {
   exit 1
 }
 
+# Only the lock holder cleans up, so a rejected, status or menu run cannot kill a running build.
 acquire_lock() {
   exec 9>"${LOCK_FILE}" || fail "Could not open ${LOCK_FILE}."
   if ! flock -n 9; then
     fail "Another jam2 operation is running."
   fi
+  trap cleanup EXIT
 }
 
 version_at_least() {
@@ -820,7 +823,7 @@ Environment="PYTHONNOUSERSITE=1"
 Environment="OBWATCH_URL=http://127.0.0.1:${OBWATCH_PORT}"
 # Refresh the root-owned Bitcoin RPC cookie (fixed JoinMarket-NG helper).
 ExecStartPre=+${JMNG_SERVICE_HELPER} prepare
-ExecStart=${BACKEND_LINK}/bin/jmwalletd serve --host 127.0.0.1 --port ${API_PORT}
+ExecStart=${BACKEND_LINK}/bin/jmwalletd --host 127.0.0.1 --port ${API_PORT}
 Restart=on-failure
 RestartSec=30
 TimeoutStopSec=60
@@ -869,6 +872,43 @@ install_units() {
     && obwatch_unit_contents | write_root_file "/etc/systemd/system/${OBWATCH_SERVICE}.service" root:root 0644 \
     && systemctl daemon-reload \
     && systemctl enable "${OBWATCH_SERVICE}" "${API_SERVICE}"
+}
+
+# Restarts both services and waits until they answer, since systemd reports a start before the app is up.
+restart_services() {
+  local deadline api obwatch
+  systemctl restart "${OBWATCH_SERVICE}" "${API_SERVICE}" || return 1
+  deadline=$((SECONDS + START_TIMEOUT))
+  while [ "${SECONDS}" -lt "${deadline}" ]; do
+    if systemctl is-active --quiet "${API_SERVICE}" && systemctl is-active --quiet "${OBWATCH_SERVICE}"; then
+      api=$(curl --insecure --silent --output /dev/null --write-out '%{http_code}' --max-time 5 \
+        "https://127.0.0.1:${API_PORT}/api/v1/session")
+      obwatch=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 5 \
+        "http://127.0.0.1:${OBWATCH_PORT}/health")
+      if [ "${api:-000}" != "000" ] && [ "${obwatch:-000}" != "000" ]; then
+        return 0
+      fi
+    fi
+    sleep 3
+  done
+  echo "# The jam2 services do not answer. See: sudo journalctl -u ${API_SERVICE} -u ${OBWATCH_SERVICE}"
+  return 1
+}
+
+# Points the backend back to PREVIOUS (a backend directory) with its release line and restarts on it.
+rollback_backend() {
+  local previous="$1" release="$2"
+  case "${previous}" in
+    "${INSTALL_ROOT}"/backend-*) ;;
+    *) return 1 ;;
+  esac
+  if [ ! -d "${previous}" ] || [ -L "${previous}" ]; then
+    return 1
+  fi
+  echo "# Switching back to the previous backend ${previous} ..."
+  activate_link "${BACKEND_LINK}" "${previous}" || return 1
+  write_metadata "${release%% *}" "${release#* }" || return 1
+  restart_services
 }
 
 remove_nginx_config() {
@@ -1015,6 +1055,8 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
   ensure_build_user || fail "Could not set up the ${BUILD_USER} build user."
   ensure_install_root || fail "Could not set up ${INSTALL_ROOT}."
 
+  previous_backend=$(readlink "${BACKEND_LINK}" 2>/dev/null)
+  previous_release=$(cat "${META_DIR}/backend.release" 2>/dev/null)
   if [ "$(active_backend_commit)" = "${JMNG_COMMIT}" ] && [ -x "${BACKEND_LINK}/bin/jmwalletd" ]; then
     echo "# Backend already at JoinMarket-NG ${JMNG_VERSION}."
   else
@@ -1047,7 +1089,15 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
   source "${RASPIBLITZ_INFO}"
   if [ "${state}" = "ready" ]; then
     echo "# Starting the jam2 services"
-    systemctl restart "${OBWATCH_SERVICE}" "${API_SERVICE}"
+    if ! restart_services; then
+      # A reinstall on a new JoinMarket-NG release falls back to the backend that ran before.
+      if [ -n "${previous_backend}" ] && [ "${previous_backend}" != "$(readlink "${BACKEND_LINK}")" ]; then
+        rollback_backend "${previous_backend}" "${previous_release}" \
+          || echo "# WARNING: The previous backend does not start either."
+        prune_builds backend "${BACKEND_LINK}"
+      fi
+      fail "The jam2 services did not start."
+    fi
   else
     echo "# jam2 services are enabled and start with the system."
   fi
@@ -1097,13 +1147,20 @@ if [ "$1" = "update" ]; then
     if [ "$(active_backend_commit)" = "${JMNG_COMMIT}" ]; then
       echo "# Backend already at JoinMarket-NG ${JMNG_VERSION}."
     else
+      previous_backend=$(readlink "${BACKEND_LINK}" 2>/dev/null)
+      previous_release=$(cat "${META_DIR}/backend.release" 2>/dev/null)
       build_backend "${JMNG_COMMIT}" || fail "Backend build failed, the active backend is unchanged."
       activate_link "${BACKEND_LINK}" "${BUILT_BACKEND}" || fail "Could not activate the backend."
       write_metadata "${JMNG_VERSION}" "${JMNG_COMMIT}" || fail "Could not write metadata."
       # Units may change with the integration, rewrite them before restart.
       install_units || fail "Could not install the jam2 services."
       echo "# Restarting jam2 services on the new backend ..."
-      systemctl try-restart "${OBWATCH_SERVICE}" "${API_SERVICE}"
+      if [ "${state}" = "ready" ] && ! restart_services; then
+        rollback_backend "${previous_backend}" "${previous_release}" \
+          || echo "# WARNING: The previous backend does not start either."
+        prune_builds backend "${BACKEND_LINK}"
+        fail "The new backend did not start."
+      fi
       prune_builds backend "${BACKEND_LINK}"
       echo "# Backend updated to JoinMarket-NG ${JMNG_VERSION}."
     fi
