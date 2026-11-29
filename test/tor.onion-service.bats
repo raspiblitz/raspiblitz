@@ -11,6 +11,8 @@ setup() {
   printf '#!/bin/bash\n"$@"\n' > "${T}/bin/sudo"
   printf '#!/bin/bash\necho "$@" >> "%s/chown.log"\n' "${T}" > "${T}/bin/chown"
   printf '#!/bin/bash\nexit 0\n' > "${T}/bin/systemctl"
+  # install as a non-root user: log the requested owner and drop it
+  printf '#!/bin/bash\na=()\nwhile [ $# -gt 0 ]; do case "$1" in -o|-g) echo "$1 $2" >> "%s/install.log"; shift 2 ;; *) a+=("$1"); shift ;; esac; done\nexec /usr/bin/install "${a[@]}"\n' "${T}" > "${T}/bin/install"
   printf '#!/bin/bash\nexit 0\n' > "${T}/bin/sleep"
   chmod +x "${T}/bin"/*
   echo "svcaddress.onion" > "${T}/tor/svc/hostname"
@@ -35,7 +37,8 @@ onion() {
   grep -q -x 'HiddenServicePort 80 127.0.0.1:1000' "${T}/tor/torrc.d/services"
   [ -z "$(awk 'NF == 0 { b++ } NF > 0 { b = 0 } b > 1' "${T}/tor/torrc.d/services")" ]
   [ "$(stat -c %a "${T}/tor/torrc.d/services")" = 644 ]
-  grep -q '^bitcoin:bitcoin ' "${T}/chown.log"
+  grep -q -x -- '-o bitcoin' "${T}/install.log"
+  grep -q -x -- '-g bitcoin' "${T}/install.log"
   [ -z "$(ls -A "${T}/stage")" ]
 }
 
@@ -59,7 +62,7 @@ onion() {
   [ "${status}" -eq 0 ]
   [ "$(cat "${T}/victim")" = keep ]
   [ -f "${T}/tor/torrc.d/services" ] && [ ! -L "${T}/tor/torrc.d/services" ]
-  [ -z "$(grep -F "${T}/victim" "${T}/chown.log")" ]
+  [ ! -e "${T}/chown.log" ] || [ -z "$(grep -F "${T}/victim" "${T}/chown.log")" ]
   # positive control: the run did rewrite the services file
   [ "$(stat -c %a "${T}/tor/torrc.d/services")" = 644 ]
 }
@@ -72,7 +75,28 @@ onion() {
   # sed -i already removed the entry, the compaction step must not have replaced the file
   [ "$(stat -c %a "${T}/tor/torrc.d/services")" = 600 ]
   [ -z "$(ls -A "${T}/stage")" ]
+  [ "$(ls -A "${T}/tor/torrc.d")" = services ]
   [[ "${output}" == *"could not tidy"* ]]
+}
+
+@test "a failed copy into torrc.d never touches the services file" {
+  # this install leaves a partial file behind and fails, like a full disk
+  printf '#!/bin/bash\necho partial > "${@: -1}"\nexit 1\n' > "${T}/bin/install"
+  chmod +x "${T}/bin/install"
+  onion off svc
+  [ "$(stat -c %a "${T}/tor/torrc.d/services")" = 600 ]
+  [ -z "$(ls -A "${T}/stage")" ]
+  [ "$(ls -A "${T}/tor/torrc.d")" = services ]
+  [[ "${output}" == *"could not tidy"* ]]
+}
+
+@test "the rename replaces a link to a directory instead of moving into it" {
+  mkdir "${T}/elsewhere"
+  printf '#!/bin/bash\nrm -f "${@: -1}"\nln -s "%s/elsewhere" "${@: -1}"\nexec /bin/mv "$@"\n' "${T}" > "${T}/bin/mv"
+  chmod +x "${T}/bin/mv"
+  onion off svc
+  [ -z "$(ls -A "${T}/elsewhere")" ]
+  [ -f "${T}/tor/torrc.d/services" ] && [ ! -L "${T}/tor/torrc.d/services" ]
 }
 
 @test "a failed awk run never replaces the services file" {
