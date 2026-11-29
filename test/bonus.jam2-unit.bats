@@ -130,6 +130,8 @@ script_function() {
   # jmwalletd is a single-command CLI: a subcommand such as 'serve' makes it exit at once
   grep -q -x "ExecStart=/opt/jam2/backend/bin/jmwalletd --host 127.0.0.1 --port $(script_value API_PORT)" <<<"${unit}"
   grep -q -x "Environment=\"ORDERBOOK_WATCHER__HTTP_HOST=127.0.0.1\"" <<<"${unit}"
+  grep -q -x "Environment=\"ORDERBOOK_WATCHER__HTTP_PORT=$(script_value OBWATCH_PORT)\"" <<<"${unit}"
+  [ -z "$(grep '^RemoveIPC=' <<<"${unit}")" ]
   [ -z "$(grep '0\.0\.0\.0' <<<"${unit}")" ]
   [ -z "$(grep '^User=root' <<<"${unit}")" ]
 }
@@ -295,4 +297,95 @@ EOF
       inside && rollback && /^[[:space:]]*fail / { failed = 1 }
       END { exit !(restart && rollback && failed) }' "${SCRIPT}"
   done
+}
+
+@test "a build may only link inside itself or to the system Python" {
+  local dir="${BATS_TEST_TMPDIR}/backend-x"
+  mkdir -p "${dir}/bin" "${dir}/lib/site"
+  ln -s lib "${dir}/lib64"
+  ln -s "$(command -v python3)" "${dir}/bin/python3"
+  ln -s python3 "${dir}/bin/python"
+  echo x > "${dir}/lib/site/mod.py"
+  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
+  [ "${status}" -eq 0 ]
+  # a link to a file the build user can still change after sealing
+  ln -s /tmp/planted.py "${dir}/lib/site/evil.py"
+  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
+  [ "${status}" -eq 1 ]
+  rm "${dir}/lib/site/evil.py"
+  ln "${dir}/lib/site/mod.py" "${dir}/lib/site/hard.py"
+  run bash -c "$(script_function check_build_links); check_build_links '${dir}'"
+  [ "${status}" -eq 1 ]
+}
+
+# Creates a throwaway signer key pair and a repo with a tag; prints nothing, sets globals.
+make_signed_repo() {
+  command -v gpg >/dev/null && command -v git >/dev/null || skip "gpg or git not installed"
+  KEYS=$(mktemp -d /tmp/jam2k.XXXXXX)
+  chmod 700 "${KEYS}"
+  local name
+  for name in good bad; do
+    gpg --homedir "${KEYS}" --batch --pinentry-mode loopback --passphrase '' \
+      --quick-gen-key "${name} <${name}@jam2.test>" ed25519 sign never 2>/dev/null
+  done
+  FPR_GOOD=$(gpg --homedir "${KEYS}" --with-colons --list-keys good@jam2.test | awk -F: '$1 == "fpr" { print $10; exit }')
+  FPR_BAD=$(gpg --homedir "${KEYS}" --with-colons --list-keys bad@jam2.test | awk -F: '$1 == "fpr" { print $10; exit }')
+  gpg --homedir "${KEYS}" --armor --export "${FPR_GOOD}" > "${KEYS}/trusted.asc"
+  REPO="${BATS_TEST_TMPDIR}/jam"
+  git init -q "${REPO}"
+  git -C "${REPO}" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
+  COMMIT=$(git -C "${REPO}" rev-parse HEAD)
+}
+
+sign_tag() {
+  GNUPGHOME="${KEYS}" git -C "${REPO}" -c user.name=t -c user.email=t@t -c gpg.program=gpg \
+    -c user.signingkey="$1" tag -f -s -m "$2" "$2" >/dev/null 2>&1
+}
+
+# Runs verify_jam_tag through the script's real as_build_user, with sudo and install reduced to the current user.
+run_verify() {
+  local home="${BATS_TEST_TMPDIR}/home" work="${BATS_TEST_TMPDIR}/work.$RANDOM"
+  mkdir -p "${home}" "${work}"
+  run bash -c "
+    $(script_function as_build_user)
+    $(script_function verify_jam_tag)
+    sudo() { [ \"\$1\" = -u ] && shift 2; [ \"\$1\" = -- ] && shift; \"\$@\"; }
+    install() { local a=(); while [ \$# -gt 0 ]; do case \"\$1\" in -o|-g) shift 2 ;; *) a+=(\"\$1\"); shift ;; esac; done; command install \"\${a[@]}\"; }
+    BUILD_USER=\$(id -un) BUILD_HOME='${home}'
+    JAM_TRUSTED_KEYRING='${KEYS}/trusted.asc' JAM_SIGNER_FINGERPRINT='${FPR_GOOD}'
+    verify_jam_tag '${work}' '${REPO}' '$1' '$2'"
+}
+
+@test "verify_jam_tag accepts only the pinned signer at the pinned commit" {
+  make_signed_repo
+  sign_tag "${FPR_GOOD}" v2.0.0-beta.9
+  run_verify v2.0.0-beta.9 "${COMMIT}"
+  [ "${status}" -eq 0 ]
+  run_verify v2.0.0-beta.9 "$(printf '0%.0s' {1..40})"
+  [ "${status}" -eq 1 ]
+  sign_tag "${FPR_BAD}" v2.0.0-beta.9
+  run_verify v2.0.0-beta.9 "${COMMIT}"
+  [ "${status}" -eq 1 ]
+  git -C "${REPO}" tag -f v2.0.0-beta.8 >/dev/null
+  run_verify v2.0.0-beta.8 ""
+  [ "${status}" -eq 1 ]
+  rm -rf "${KEYS}"
+}
+
+@test "verify_jam_tag ignores a git config planted in the build home" {
+  make_signed_repo
+  sign_tag "${FPR_BAD}" v2.0.0-beta.9
+  local home="${BATS_TEST_TMPDIR}/home"
+  mkdir -p "${home}"
+  # A fake gpg that claims a valid signature by the pinned key
+  printf '#!/bin/sh\necho "[GNUPG:] NEWSIG"\necho "[GNUPG:] GOODSIG X good"\necho "[GNUPG:] VALIDSIG %s 2026-01-01 0 4 0 22 10 00 %s"\necho "[GNUPG:] TRUST_ULTIMATE 0 pgp"\nexit 0\n' \
+    "${FPR_GOOD}" "${FPR_GOOD}" > "${home}/fakegpg"
+  chmod +x "${home}/fakegpg"
+  printf '[gpg]\n\tprogram = %s\n' "${home}/fakegpg" > "${home}/.gitconfig"
+  # positive control: git does use that config when nothing overrides it
+  run env HOME="${home}" git -C "${REPO}" verify-tag --raw v2.0.0-beta.9
+  [ "${status}" -eq 0 ]
+  run_verify v2.0.0-beta.9 "${COMMIT}"
+  [ "${status}" -eq 1 ]
+  rm -rf "${KEYS}"
 }

@@ -92,7 +92,8 @@ BASIC_AUTH_USER="admin"
 BITCOIN_CONFIG="/mnt/hdd/app-data/bitcoin/bitcoin.conf"
 RASPIBLITZ_INFO="/home/admin/raspiblitz.info"
 RASPIBLITZ_CONF="/mnt/hdd/app-data/raspiblitz.conf"
-LOCK_FILE="/run/lock/jam2.lock"
+# Root-only directory: a lock file in the world-writable /run/lock could be pre-created by any user.
+LOCK_FILE="/run/jam2.lock"
 # Seconds the services get to answer after a restart
 START_TIMEOUT=180
 # 3 GiB free on /opt and /home for the build
@@ -194,7 +195,8 @@ version_at_least() {
 # from its home directory. Prefix with 'env VAR=value' to add variables.
 as_build_user() {
   sudo -u "${BUILD_USER}" -- env -i HOME="${BUILD_HOME}" PATH="/usr/bin:/bin" \
-    LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+    LANG=C.UTF-8 LC_ALL=C.UTF-8 TMPDIR="${BUILD_HOME}" \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     /bin/bash -c 'cd "${HOME}" || exit 1; exec "$@"' jam2-build "$@"
 }
 
@@ -204,8 +206,27 @@ as_jmng_user() {
     /bin/bash -c 'cd "${HOME}" || exit 1; exec "$@"' jam2-run "$@"
 }
 
+# Removes everything an earlier build could have left behind for a later one (processes, cron/at jobs, home, temp files).
+reset_build_user_state() {
+  stop_build_user_processes || return 1
+  if command -v crontab >/dev/null 2>&1; then
+    crontab -r -u "${BUILD_USER}" >/dev/null 2>&1
+  fi
+  rm -f "/var/spool/cron/crontabs/${BUILD_USER}"
+  if [ -d /var/spool/cron/atjobs ]; then
+    find /var/spool/cron/atjobs -xdev -user "${BUILD_USER}" -type f -delete 2>/dev/null
+  fi
+  find /tmp /var/tmp /dev/shm /run/lock -xdev -user "${BUILD_USER}" -delete 2>/dev/null
+  if [ -L "${BUILD_HOME}" ]; then
+    return 1
+  fi
+  rm -rf --one-file-system -- "${BUILD_HOME}" || return 1
+  install -d -o "${BUILD_USER}" -g "${BUILD_USER}" -m 0700 "${BUILD_HOME}"
+}
+
 # Sets NEW_WORKDIR. Not called in a subshell, so cleanup sees the directory.
 new_build_workdir() {
+  reset_build_user_state || return 1
   NEW_WORKDIR=$(as_build_user mktemp -d "${BUILD_HOME}/build.XXXXXXXX") || return 1
   case "${NEW_WORKDIR}" in
     "${BUILD_HOME}"/build.*) ;;
@@ -311,9 +332,31 @@ stage_dir() {
   install -d -o "$2" -g "$2" -m 0755 "${dir}"
 }
 
+# Fails when DIR holds a symlink that leaves DIR (other than to the system Python) or a hardlinked file.
+check_build_links() {
+  local dir="$1" python_real link target
+  python_real=$(readlink -f "$(command -v python3)") || return 1
+  while IFS= read -r -d '' link; do
+    target=$(readlink -f "${link}")
+    case "${target}" in
+      "${dir}"/*) continue ;;
+    esac
+    if [ -n "${target}" ] && [ "${target}" = "${python_real}" ]; then
+      continue
+    fi
+    echo "# FAIL: ${link} points outside the build."
+    return 1
+  done < <(find "${dir}" -type l -print0)
+  if [ -n "$(find "${dir}" -type f -links +1 -print -quit)" ]; then
+    echo "# FAIL: ${dir} contains hardlinked files."
+    return 1
+  fi
+}
+
 # Hand a finished build to root: root-owned, not writable by anyone else.
 seal_dir() {
   local dir="$1"
+  check_build_links "${dir}" || return 1
   chown -R --no-dereference root:root "${dir}" || return 1
   chmod -R u+rwX,go+rX,go-w "${dir}" || return 1
   if [ -n "$(find "${dir}" ! -user root -print -quit)" ] \
@@ -788,7 +831,6 @@ RestrictSUIDSGID=true
 RestrictRealtime=true
 RestrictNamespaces=true
 LockPersonality=true
-RemoveIPC=true
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged
@@ -1074,8 +1116,9 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
 
   echo "# *** ACTIVATING JAM2 ***"
   refresh_basic_auth || fail "Could not set up basic auth."
-  install_units || fail "Could not install the jam2 services."
+  # nginx first: a rejected config must not leave enabled services behind.
   install_nginx_config || fail "Could not install the nginx config."
+  install_units || fail "Could not install the jam2 services."
 
   echo "# Updating Firewall"
   ufw allow from any to any port "${HTTPS_PORT}" comment 'allow jam2 HTTPS'
