@@ -16,17 +16,18 @@ source /mnt/hdd/app-data/raspiblitz.conf
 tor_conf_dir="/mnt/hdd/app-data/tor"
 torrc_services="${tor_conf_dir}/torrc.d/services"
 
-# Rewrites the services file without repeated empty lines, staging it in a root-created dotfile next to it (torrc.d is root-only; tor skips dotfiles).
+# Rewrites the services file without repeated empty lines, staged in a root-private temp dir outside the Tor tree.
 compact_torrc_services() {
-  local tmp
-  tmp=$(sudo mktemp "${tor_conf_dir}/torrc.d/.services.XXXXXX") || return 1
-  if sudo awk 'NF > 0 {blank=0} NF == 0 {blank++} blank < 2' "${torrc_services}" | sudo tee "${tmp}" >/dev/null &&
-    sudo chown bitcoin:bitcoin "${tmp}" &&
-    sudo chmod 644 "${tmp}" &&
-    sudo mv -f "${tmp}" "${torrc_services}"; then
+  local stage
+  stage=$(sudo mktemp -d) || return 1
+  if sudo awk -v out="${stage}/services" 'BEGIN {printf "" > out} NF > 0 {blank=0} NF == 0 {blank++} blank < 2 {print > out}' "${torrc_services}" &&
+    sudo chown bitcoin:bitcoin "${stage}/services" &&
+    sudo chmod 644 "${stage}/services" &&
+    sudo mv -f "${stage}/services" "${torrc_services}"; then
+    sudo rm -rf "${stage}"
     return 0
   fi
-  sudo rm -f "${tmp}"
+  sudo rm -rf "${stage}"
   echo "# WARNING: could not tidy ${torrc_services}"
   return 1
 }

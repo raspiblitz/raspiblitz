@@ -5,7 +5,9 @@
 setup() {
   # BATS_TEST_TMPDIR needs bats >= 1.4; ubuntu-22.04 ships 1.2
   T=$(mktemp -d)
-  mkdir -p "${T}/bin" "${T}/tor/torrc.d" "${T}/tor/svc" "${T}/cache/tmp"
+  mkdir -p "${T}/bin" "${T}/tor/torrc.d" "${T}/tor/svc" "${T}/cache/tmp" "${T}/stage"
+  # staging dirs from mktemp -d land in ${T}/stage so the tests can check they are removed
+  export TMPDIR="${T}/stage"
   printf '#!/bin/bash\n"$@"\n' > "${T}/bin/sudo"
   printf '#!/bin/bash\necho "$@" >> "%s/chown.log"\n' "${T}" > "${T}/bin/chown"
   printf '#!/bin/bash\nexit 0\n' > "${T}/bin/systemctl"
@@ -34,7 +36,7 @@ onion() {
   [ -z "$(awk 'NF == 0 { b++ } NF > 0 { b = 0 } b > 1' "${T}/tor/torrc.d/services")" ]
   [ "$(stat -c %a "${T}/tor/torrc.d/services")" = 644 ]
   grep -q '^bitcoin:bitcoin ' "${T}/chown.log"
-  [ -z "$(find "${T}/tor/torrc.d" -name '.services.*')" ]
+  [ -z "$(ls -A "${T}/stage")" ]
 }
 
 @test "creating a service adds one entry and keeps the others" {
@@ -44,7 +46,8 @@ onion() {
   grep -q -x 'HiddenServicePort 443 127.0.0.1:2001' "${T}/tor/torrc.d/services"
   grep -q -x 'HiddenServicePort 80 127.0.0.1:1000' "${T}/tor/torrc.d/services"
   [ -z "$(awk 'NF == 0 { b++ } NF > 0 { b = 0 } b > 1' "${T}/tor/torrc.d/services")" ]
-  [ -z "$(find "${T}/tor/torrc.d" -name '.services.*')" ]
+  [ -z "$(ls -A "${T}/stage")" ]
+  [ "$(ls -A "${T}/tor/torrc.d")" = services ]
 }
 
 @test "a link planted in the old shared cache dir is never written through" {
@@ -68,6 +71,25 @@ onion() {
   onion off svc
   # sed -i already removed the entry, the compaction step must not have replaced the file
   [ "$(stat -c %a "${T}/tor/torrc.d/services")" = 600 ]
-  [ -z "$(find "${T}/tor/torrc.d" -name '.services.*')" ]
+  [ -z "$(ls -A "${T}/stage")" ]
   [[ "${output}" == *"could not tidy"* ]]
+}
+
+@test "a failed awk run never replaces the services file" {
+  # this awk writes its output and then fails, like a read error halfway through the file
+  printf '#!/bin/bash\n/usr/bin/awk "$@"\nexit 2\n' > "${T}/bin/awk"
+  chmod +x "${T}/bin/awk"
+  onion off svc
+  [ "$(stat -c %a "${T}/tor/torrc.d/services")" = 600 ]
+  [ -z "$(ls -A "${T}/stage")" ]
+  [[ "${output}" == *"could not tidy"* ]]
+}
+
+@test "an empty services file stays valid" {
+  : > "${T}/tor/torrc.d/services"
+  onion off svc
+  [ "${status}" -eq 0 ]
+  [ -f "${T}/tor/torrc.d/services" ] && [ ! -s "${T}/tor/torrc.d/services" ]
+  [ "$(stat -c %a "${T}/tor/torrc.d/services")" = 644 ]
+  [[ "${output}" != *"could not tidy"* ]]
 }
