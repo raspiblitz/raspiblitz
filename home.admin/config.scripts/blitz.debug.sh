@@ -457,6 +457,19 @@ else
   echo "- JoinMarket-NG is OFF by config"
 fi
 
+if [ "${jam2}" == "on" ]; then
+  echo
+  echo "*** JAM2 SERVICES STATUS ***"
+  sudo systemctl status jam2-api jam2-obwatch -n2 --no-pager
+  echo
+  echo "*** LAST 20 JAM2 API LOGS ***"
+  echo "sudo journalctl -u jam2-api -b --no-pager -n20"
+  sudo journalctl -u jam2-api -b --no-pager -n20
+  echo
+else
+  echo "- jam2 is OFF by config"
+fi
+
 echo
 echo "*** MOUNTED DRIVES ***"
 echo "df -T -h"
