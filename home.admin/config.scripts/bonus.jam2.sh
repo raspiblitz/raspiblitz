@@ -1060,21 +1060,26 @@ restore_nginx_config() {
 }
 
 install_nginx_config() {
-  local file backup
+  local file backup failed=0
   backup=$(mktemp -d) || return 1
+  WORKDIRS+=("${backup}")
   if ! backup_nginx_config "${backup}"; then
     rm -rf "${backup}"
     return 1
   fi
   for file in "${NGINX_SNIPPETS[@]}"; do
-    install -o root -g root -m 0644 "${NGINX_ASSETS}/snippets/${file}" "/etc/nginx/snippets/${file}" || break
+    install -o root -g root -m 0644 "${NGINX_ASSETS}/snippets/${file}" "/etc/nginx/snippets/${file}" \
+      || { failed=1; break; }
   done
-  for file in "${NGINX_SITES[@]}"; do
-    install -o root -g root -m 0644 "${NGINX_ASSETS}/sites-available/${file}" "/etc/nginx/sites-available/${file}" \
-      && ln -sfn "/etc/nginx/sites-available/${file}" "/etc/nginx/sites-enabled/${file}" || break
-  done
-  if ! nginx -t; then
-    echo "# FAIL: nginx rejected the jam2 config, restoring the previous one."
+  if [ "${failed}" -eq 0 ]; then
+    for file in "${NGINX_SITES[@]}"; do
+      install -o root -g root -m 0644 "${NGINX_ASSETS}/sites-available/${file}" "/etc/nginx/sites-available/${file}" \
+        && ln -sfn "/etc/nginx/sites-available/${file}" "/etc/nginx/sites-enabled/${file}" \
+        || { failed=1; break; }
+    done
+  fi
+  if [ "${failed}" -ne 0 ] || ! nginx -t; then
+    echo "# FAIL: The jam2 nginx config could not be installed, restoring the previous one."
     restore_nginx_config "${backup}"
     rm -rf "${backup}"
     nginx -t && systemctl reload nginx

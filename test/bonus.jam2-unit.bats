@@ -666,7 +666,42 @@ nginx_helpers() {
   [ -L "${n}/sites-enabled/jam2_ssl.conf" ]
   [ ! -e "${n}/sites-available/jam2_tor.conf" ]
   [ ! -e "${n}/sites-enabled/jam2_tor.conf" ]
-  [ "$(script_function install_nginx_config | grep -c 'restore_nginx_config "${backup}"')" -eq 1 ]
+}
+
+# Runs install_nginx_config against a test nginx tree; INSTALL_FAILS names an asset whose install fails, NGINX_OK=0 rejects the config.
+run_install_nginx() {
+  run bash -c "
+    $(nginx_helpers)
+    $(script_function install_nginx_config | sed "s#/etc/nginx#${BATS_TEST_TMPDIR}/nginx#g")
+    NGINX_ASSETS='${BATS_TEST_DIRNAME}/../home.admin/assets/nginx'
+    WORKDIRS=()
+    install() { case \"\${@: -1}\" in *'${INSTALL_FAILS:-none}') return 1 ;; esac; command cp \"\${@: -2:1}\" \"\${@: -1}\"; }
+    nginx() { [ '${NGINX_OK:-1}' = 1 ]; }
+    systemctl() { :; }
+    install_nginx_config"
+}
+
+@test "install_nginx_config fails and restores the old config when an install step fails" {
+  local n="${BATS_TEST_TMPDIR}/nginx"
+  mkdir -p "${n}/snippets" "${n}/sites-available" "${n}/sites-enabled"
+  echo old > "${n}/sites-available/jam2_ssl.conf"
+  ln -s "${n}/sites-available/jam2_ssl.conf" "${n}/sites-enabled/jam2_ssl.conf"
+  INSTALL_FAILS=jam2_tor.conf run_install_nginx
+  [ "${status}" -eq 1 ]
+  [ "$(cat "${n}/sites-available/jam2_ssl.conf")" = old ]
+  [ ! -e "${n}/sites-enabled/jam2_tor_ssl.conf" ]
+  [ ! -e "${n}/snippets/jam2-locations.conf" ]
+  INSTALL_FAILS=jam2-locations.conf run_install_nginx
+  [ "${status}" -eq 1 ]
+  [ ! -e "${n}/sites-enabled/jam2_tor.conf" ]
+  NGINX_OK=0 run_install_nginx
+  [ "${status}" -eq 1 ]
+  [ "$(cat "${n}/sites-available/jam2_ssl.conf")" = old ]
+  # positive control: a good install replaces the old files and enables every site
+  run_install_nginx
+  [ "${status}" -eq 0 ]
+  [ "$(cat "${n}/sites-available/jam2_ssl.conf")" != old ]
+  [ -L "${n}/sites-enabled/jam2_tor_ssl.conf" ]
 }
 
 @test "removing the legacy Jam onion service keeps the jam2 one" {
@@ -687,4 +722,8 @@ nginx_helpers() {
   grep -q -x 'HiddenServicePort 80 127.0.0.1:7512' "${torrc}"
   [ -z "$(grep -x '# Hidden Service for jam' "${torrc}")" ]
   [ -z "$(grep '127.0.0.1:7502' "${torrc}")" ]
+  # recreating the legacy service (its 'on' path) also leaves jam2 alone
+  run env PATH="${stubs}:${PATH}" runBehindTor=on bash "${BATS_TEST_TMPDIR}/onion.sh" jam 80 7502 443 7503
+  grep -q -x 'HiddenServicePort 80 127.0.0.1:7512' "${torrc}"
+  [ "$(grep -c -x '# Hidden Service for jam' "${torrc}")" -eq 1 ]
 }
