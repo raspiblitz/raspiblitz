@@ -16,6 +16,21 @@ source /mnt/hdd/app-data/raspiblitz.conf
 tor_conf_dir="/mnt/hdd/app-data/tor"
 torrc_services="${tor_conf_dir}/torrc.d/services"
 
+# Rewrites the services file without repeated empty lines, staging it in a root-created dotfile next to it (torrc.d is root-only; tor skips dotfiles).
+compact_torrc_services() {
+  local tmp
+  tmp=$(sudo mktemp "${tor_conf_dir}/torrc.d/.services.XXXXXX") || return 1
+  if sudo awk 'NF > 0 {blank=0} NF == 0 {blank++} blank < 2' "${torrc_services}" | sudo tee "${tmp}" >/dev/null &&
+    sudo chown bitcoin:bitcoin "${tmp}" &&
+    sudo chmod 644 "${tmp}" &&
+    sudo mv -f "${tmp}" "${torrc_services}"; then
+    return 0
+  fi
+  sudo rm -f "${tmp}"
+  echo "# WARNING: could not tidy ${torrc_services}"
+  return 1
+}
+
 # delete a hidden service
 if [ "$1" == "off" ]; then
 
@@ -29,15 +44,7 @@ if [ "$1" == "off" ]; then
   sudo sed -i "/# Hidden Service for ${service}/,/^\s*$/{d}" "${torrc_services}"
 
   # remove double empty lines
-  _temp=$(mktemp -p /dev/shm/)
-  sudo mkdir /var/cache/raspiblitz/tmp 2>/dev/null
-  sudo cp "${torrc_services}" /var/cache/raspiblitz/tmp
-  sudo chmod 777 /var/cache/raspiblitz/tmp
-  sudo chown -R admin:admin /var/cache/raspiblitz/tmp
-  sudo awk 'NF > 0 {blank=0} NF == 0 {blank++} blank < 2' "${torrc_services}" > "${_temp}"
-  sudo mv "${_temp}" "${torrc_services}"
-  sudo chmod 644 "${torrc_services}"
-  sudo chown bitcoin:bitcoin "${torrc_services}"
+  compact_torrc_services
 
   echo "# OK service is removed - reloading Tor ..."
   sudo systemctl reload tor@default
@@ -99,14 +106,7 @@ HiddenServicePort $toPort 127.0.0.1:$fromPort" | sudo tee -a "${torrc_services}"
   fi
 
   # remove double empty lines
-  sudo mkdir /var/cache/raspiblitz/tmp 2>/dev/null
-  sudo cp "${torrc_services}" /var/cache/raspiblitz/tmp
-  sudo chmod 777 /var/cache/raspiblitz/tmp
-  sudo chown -R admin:admin /var/cache/raspiblitz/tmp
-  sudo awk 'NF > 0 {blank=0} NF == 0 {blank++} blank < 2' "${torrc_services}" > /var/cache/raspiblitz/tmp/services
-  sudo mv /var/cache/raspiblitz/tmp/services "${torrc_services}"
-  sudo chmod 644 "${torrc_services}"
-  sudo chown bitcoin:bitcoin "${torrc_services}"
+  compact_torrc_services
 
   # reload tor
   echo
