@@ -891,7 +891,16 @@ systemctl enable background
 # TOR #
 #######
 echo
+# shellcheck source=home.admin/config.scripts/tor.build.sh
+source /home/admin/config.scripts/tor.build.sh || exit 1
+if systemd-detect-virt --chroot; then
+  # Package installation does not start tor@default inside the Packer chroot.
+  # Have a client ready before the Tor installer adds and refreshes its Onion source.
+  apt-get -o Dpkg::Options::=--force-confold install -y tor || exit 1
+  start_build_tor --new-source || exit 1
+fi
 /home/admin/config.scripts/tor.install.sh install || exit 1
+start_build_tor || exit 1
 
 ###########
 # BITCOIN #
@@ -956,6 +965,8 @@ echo "Take the chance & look through the output above if you can spot any errors
 echo -e "\nIMPORTANT IF YOU WANT TO MAKE A RELEASE IMAGE FROM THIS BUILD:"
 echo "1. login fresh --> user:admin password:raspiblitz"
 echo -e "2. run --> release\n"
+
+stop_build_tor || exit 1
 
 # make sure that at least the code is available (also if no internet)
 echo "** DISPLAY(${display})"

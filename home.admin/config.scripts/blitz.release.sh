@@ -85,7 +85,10 @@ echo -e "nameserver 1.1.1.1\nnameserver 84.200.69.80" | sudo tee /etc/resolv.con
 echo "OK"
 
 # update system (only security updates with minimal risk of breaking changes)
+# shellcheck source=home.admin/config.scripts/tor.build.sh
+source /home/admin/config.scripts/tor.build.sh || exit 1
 if [ "$1" != "-quick" ]; then
+  start_build_tor || exit 1
   echo
   echo "update OS ..."
   sudo apt-get update -y
@@ -96,6 +99,7 @@ else
   echo
   echo "skipping OS update ..."
 fi
+stop_build_tor || exit 1
 
 # SSH Pubkeys (make unique for every sd card image install)
 echo
