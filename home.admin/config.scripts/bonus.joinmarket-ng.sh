@@ -23,7 +23,7 @@
 # as the unprivileged app user.
 #
 # After upgrading the scripts, run install/update as admin/root to reconcile
-# the maker unit, then restart it explicitly. NG 0.42.0 requires a registered
+# the maker unit, then restart it explicitly. NG 0.42.0+ requires a registered
 # selected wallet identity or an explicit wallet.bip39_passphrase (possibly
 # empty) when staging is missing, including at boot and after service stops.
 # A stored mnemonic_password alone is not sufficient for an older wallet.
@@ -41,7 +41,7 @@ USER_JM="joinmarketng"
 # VERSION
 # Pinning a specific version/commit for stability
 GITHUB_REPO="https://github.com/joinmarket-ng/joinmarket-ng"
-GITHUB_TAG="0.42.0"
+GITHUB_TAG="0.44.1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVICE_HELPER="/usr/local/sbin/raspiblitz-joinmarket-ng-service"
 SERVICE_HELPER_SOURCE="${SCRIPT_DIR}/joinmarket-ng-service.sh"
