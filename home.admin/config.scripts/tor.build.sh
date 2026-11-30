@@ -52,6 +52,7 @@ start_build_tor_chroot() {
 
 start_build_tor() {
   local listeners invocation attempt
+  local max_attempts=90
   local -a active log failure_log
   if [ "${1:-}" != --new-source ] &&
     ! grep -Eq '^[[:space:]]*deb(-src)?[[:space:]]+(\[[^]]*\][[:space:]]+)?tor\+https?://' /etc/apt/sources.list.d/tor.list 2>/dev/null; then
@@ -77,6 +78,8 @@ start_build_tor() {
 
   if systemd-detect-virt --chroot; then
     start_build_tor_chroot || return 1
+    # Emulated ARM takes longer to validate the relay descriptors.
+    max_attempts=300
     active=(kill -0 "$build_tor_pid")
     log=(cat -- "$build_tor_dir/tor.log")
     failure_log=(tail -n 25 -- "$build_tor_dir/tor.log")
@@ -93,7 +96,7 @@ start_build_tor() {
     log=(sudo journalctl --quiet --no-pager --output=cat "_SYSTEMD_INVOCATION_ID=$invocation")
     failure_log=(sudo journalctl --quiet --no-pager --output=cat -n 25 --unit="$build_tor_unit")
   fi
-  for ((attempt=0; attempt<90; attempt++)); do
+  for ((attempt=0; attempt<max_attempts; attempt++)); do
     "${active[@]}" 2>/dev/null || break
     if "${log[@]}" | grep -F 'Bootstrapped 100%' >/dev/null; then
       echo 'Temporary Tor APT transport bootstrapped.'

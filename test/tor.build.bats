@@ -61,8 +61,12 @@ setup() {
       echo 'fixture Tor startup failure'
       return 1
     fi
-    echo 'Bootstrapped 100% (done): Done'
-    exec sleep 15
+    if [[ ${TOR_BOOTSTRAP:-1} == 1 ]]; then
+      echo 'Bootstrapped 100% (done): Done'
+    else
+      echo 'Bootstrapped 75% (enough_dirinfo): Loaded enough directory info to build circuits'
+    fi
+    exec sleep 120
   }
 
   export -f grep ss sudo sleep systemd-detect-virt mktemp chown setpriv
@@ -156,5 +160,16 @@ setup() {
   [ "$status" -eq 1 ]
   [[ "$output" == *'fixture Tor startup failure'* ]]
   [[ "$output" != *'package-phase'* ]]
+  [ -z "$(find "$BATS_TEST_TMPDIR" -mindepth 1 -maxdepth 1 -name 'tor-state.*' -print)" ]
+}
+
+@test "an emulated chroot has a longer, bounded wait without a clearnet fallback" {
+  [ "$EUID" -eq 0 ] || skip "the image chroot is provisioned as root"
+  export TOR_CHROOT=1 TOR_BOOTSTRAP=0
+  run bash -c 'source "$TOR_HELPER"; start_build_tor --new-source || exit 1; echo package-phase'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'Bootstrapped 75%'* ]]
+  [[ "$output" != *'package-phase'* ]]
+  [ "$(grep -c '^sleep 2$' "$TOR_TRACE")" -eq 300 ]
   [ -z "$(find "$BATS_TEST_TMPDIR" -mindepth 1 -maxdepth 1 -name 'tor-state.*' -print)" ]
 }
