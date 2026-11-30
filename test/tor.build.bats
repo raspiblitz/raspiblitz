@@ -42,7 +42,30 @@ setup() {
     printf '%s\n' "sleep $1" >> "$TOR_TRACE"
   }
 
-  export -f grep ss sudo sleep
+  systemd-detect-virt() {
+    [[ "$1" == --chroot && ${TOR_CHROOT:-0} == 1 ]]
+  }
+
+  mktemp() {
+    [ "$*" = '-d /run/raspiblitz-build-tor.XXXXXXXX' ] || return 1
+    command mktemp -d "$BATS_TEST_TMPDIR/tor-state.XXXXXXXX"
+  }
+
+  chown() {
+    [ "$1" = debian-tor:debian-tor ]
+  }
+
+  setpriv() {
+    printf '%s\n' "$*" >> "$TOR_TRACE"
+    if [[ ${TOR_SERVICE_DOWN:-0} == 1 ]]; then
+      echo 'fixture Tor startup failure'
+      return 1
+    fi
+    echo 'Bootstrapped 100% (done): Done'
+    exec sleep 15
+  }
+
+  export -f grep ss sudo sleep systemd-detect-virt mktemp chown setpriv
 }
 
 @test "a direct HTTPS APT source leaves Tor untouched" {
@@ -103,4 +126,35 @@ setup() {
   export TOR_LOAD_STATE=loaded
   run bash -c 'source "$TOR_HELPER"; start_build_tor || exit 1'
   [ "$status" -eq 1 ]
+}
+
+@test "a chroot starts Tor before its Onion source exists and reaps its own process" {
+  [ "$EUID" -eq 0 ] || skip "the image chroot is provisioned as root"
+  export TOR_CHROOT=1
+  rm -- "$TOR_SOURCE"
+  run bash -c '
+    source "$TOR_HELPER"
+    start_build_tor --new-source || exit 1
+    pid=$build_tor_pid
+    dir=$build_tor_dir
+    kill -0 "$pid" && test -f "$dir/torrc" || exit 1
+    start_build_tor --new-source && test "$build_tor_pid" = "$pid" || exit 1
+    stop_build_tor || exit 1
+    ! kill -0 "$pid" 2>/dev/null && test ! -e "$dir"
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Temporary Tor APT transport bootstrapped.'* ]]
+  grep -Fq -- '--reuid=debian-tor --regid=debian-tor --init-groups /usr/bin/tor' "$TOR_TRACE"
+  grep -Fq -- '--SocksPort 127.0.0.1:9050 IsolateDestAddr' "$TOR_TRACE"
+  ! grep -Eq '^systemd-run|^systemctl' "$TOR_TRACE"
+}
+
+@test "a chroot Tor startup failure aborts and removes temporary state" {
+  [ "$EUID" -eq 0 ] || skip "the image chroot is provisioned as root"
+  export TOR_CHROOT=1 TOR_SERVICE_DOWN=1
+  run bash -c 'source "$TOR_HELPER"; start_build_tor --new-source || exit 1; echo package-phase'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'fixture Tor startup failure'* ]]
+  [[ "$output" != *'package-phase'* ]]
+  [ -z "$(find "$BATS_TEST_TMPDIR" -mindepth 1 -maxdepth 1 -name 'tor-state.*' -print)" ]
 }

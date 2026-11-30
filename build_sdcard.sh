@@ -891,9 +891,15 @@ systemctl enable background
 # TOR #
 #######
 echo
-/home/admin/config.scripts/tor.install.sh install || exit 1
 # shellcheck source=home.admin/config.scripts/tor.build.sh
 source /home/admin/config.scripts/tor.build.sh || exit 1
+if systemd-detect-virt --chroot; then
+  # Package installation does not start tor@default inside the Packer chroot.
+  # Have a client ready before the Tor installer adds and refreshes its Onion source.
+  apt-get -o Dpkg::Options::=--force-confold install -y tor || exit 1
+  start_build_tor --new-source || exit 1
+fi
+/home/admin/config.scripts/tor.install.sh install || exit 1
 start_build_tor || exit 1
 
 ###########
