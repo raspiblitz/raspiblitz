@@ -3,7 +3,7 @@
 # Based on: https://gist.github.com/normandmickey/3f10fc077d15345fb469034e3697d0d0
 
 # https://github.com/btcpayserver/NBXplorer/tags
-NBXplorerVersion="v2.6.21"
+NBXplorerVersion="v2.6.23"
 # https://github.com/btcpayserver/btcpayserver/releases
 BTCPayVersion="v2.4.7"
 
@@ -33,20 +33,21 @@ function PGPverify() {
 function DotNetInstall() {
   # https://dotnet.microsoft.com/en-us/download/dotnet/10.0
   # SHA512 checksums: https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json
-  dotNetVersion="10.0.403"
+  dotNetVersion="10.0.404"
+  # The .NET runtime needs ICU even if the SDK is installed.
+  sudo apt-get -y install libunwind8 gettext libssl-dev libicu-dev || exit 1
   if sudo -u btcpay /home/btcpay/dotnet/dotnet --list-sdks 2>/dev/null | grep -q "^${dotNetVersion} "; then
     echo "# .NET SDK ${dotNetVersion} is already installed"
     return 0
   fi
   echo "# install .NET SDK ${dotNetVersion}"
-  sudo apt-get -y install libunwind8 gettext libssl-dev
   cpu=$(uname -m)
   if [ "${cpu}" = "aarch64" ]; then
     binaryVersion="arm64"
-    dotNetChecksum="0966aa2b70f4677b8319be9df447a78a0dcd6164836425b55a68fd714f4023feb87b4cac21b9a996b79472ad54487cd0adcd2a9dfd570e2b2a1d26423a2baa9b"
+    dotNetChecksum="3533a3869da219cac45c567aadac3d8e96cdf1c6a04fe1c1d5fdeefea5d45af8424488f0144730d11b4a751f7ad546fb11e4c2b2725cd8401efee726711f8f11"
   elif [ "${cpu}" = "x86_64" ]; then
     binaryVersion="x64"
-    dotNetChecksum="b7b3d8461cf98b07d2552ce9199702fa3ad010ac2671a5f8cd5136f7534e50f6855ba7bbb02b11494563f1d04156276a31cda1103b900e5eecd0d9473dc7b9c5"
+    dotNetChecksum="577d0eb17fec33d029104c5c63a1ab0accc3e28776274abef2218dbac5af18d2109b5406d26b31d76f5c245215e3ba0926a94c20246c672c41847c9e1eb1dc50"
   else
     echo "# FAIL! CPU (${cpu}) not supported."
     echo "result='dotnet cpu not supported'"
