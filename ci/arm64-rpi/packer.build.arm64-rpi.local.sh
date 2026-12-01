@@ -14,6 +14,7 @@ sudo apt install -y \
   wget \
   curl \
   ca-certificates \
+  gnupg \
   dosfstools \
   fdisk \
   gdisk \
@@ -62,11 +63,14 @@ echo "# Setting the variables: $*"
 # running from the ci/arm64-rpi/packer-builder-arm directory
 source ../../set_variables.sh
 set_variables "$@"
+read -r -a build_vars <<< "$vars"
+if [[ " $vars " != *' -var image_link='* ]]; then
+  image=$(bash ../verify-base-image.sh "$PWD/../.packer-verified") || exit 1
+  build_vars+=(-var "image_link=file://$image")
+fi
 
 cp ../build.arm64-rpi.pkr.hcl ./
 cp ../build.raspiblitz.sh ./
 
 echo -e "\n# Build the image"
-command="packer build ${vars} build.arm64-rpi.pkr.hcl"
-echo "# Running: $command"
-$command || exit 1
+packer build "${build_vars[@]}" build.arm64-rpi.pkr.hcl
