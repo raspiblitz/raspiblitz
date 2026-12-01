@@ -7,7 +7,7 @@
 APPID="albyhub" # one-word lower-case no-specials
 
 # https://github.com/getAlby/hub/releases
-VERSION="1.20.0"
+VERSION="1.24.8"
 
 # port numbers the app should run on
 # delete if not an web app
@@ -20,6 +20,7 @@ PORT_TOR_SSL="8032"
 if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "-help" ]; then
   echo "# bonus.${APPID}.sh status            -> status information (key=value)"
   echo "# bonus.${APPID}.sh install           -> install the app"
+  echo "# bonus.${APPID}.sh update            -> install the verified release for an existing service"
   echo "# bonus.${APPID}.sh uninstall         -> uninstall the app"
   echo "# bonus.${APPID}.sh on                -> activate the app"
   echo "# bonus.${APPID}.sh off [delete-data] -> deactivate the app"
@@ -148,13 +149,13 @@ fi
 # INSTALL
 ##########################
 
-if [ "$1" = "install" ]; then
+if [ "$1" = "install" ] || [ "$1" = "update" ]; then
 
   echo "# Installing ${APPID} ..."
 
   case "${cpu}" in
-    aarch64) arch=aarch64; digest=cabb3cc33bf69ebf2c43f79e39ba5b7f8a87121ffeaa4b668fdc063f2902091e ;;
-    x86_64) arch=x86_64; digest=3282b605d0a69669649525fd189b89c1660f3d77e4b57c16cd5a0a60923d3bb4 ;;
+    aarch64) arch=aarch64; digest=586eda3dd84b6b1c79e1a97cb72810ef24caf468bc64ca0e941d5c33c85bfd44 ;;
+    x86_64) arch=x86_64; digest=9515dd4bc3b2b32878fac0171d711c1d61e19a06af9636123144a2351fcbb338 ;;
     *) echo "error='Unsupported Alby Hub architecture'"; exit 1 ;;
   esac
   asset="albyhub-Server-Linux-${arch}.tar.bz2"
@@ -198,6 +199,51 @@ if [ "$1" = "install" ]; then
     sudo install -m 0644 libldk_node.so "$installDir/lib/libldk_node.so" &&
     sudo install -m 0755 albyhub "$installDir/bin/albyhub" &&
     sudo chmod 0755 "$installDir" || exit 1
+
+  if [ "$1" = "update" ]; then
+    unit="/etc/systemd/system/${APPID}.service"
+    if [ "$(systemctl show "$APPID" --property=FragmentPath --value)" != "$unit" ] ||
+       [ -n "$(systemctl show "$APPID" --property=DropInPaths --value)" ] ||
+       ! grep -Eq '^ExecStart=/(home|opt)/albyhub/bin/albyhub$' "$unit" ||
+       ! grep -Eq '^Environment=LD_LIBRARY_PATH=/(home|opt)/albyhub/lib$' "$unit"; then
+      echo "error='Alby Hub update needs a standard RaspiBlitz service unit'"
+      exit 1
+    fi
+
+    sed -e 's|^ExecStart=/home/albyhub/bin/albyhub$|ExecStart=/opt/albyhub/bin/albyhub|' \
+        -e 's|^Environment=LD_LIBRARY_PATH=/home/albyhub/lib$|Environment=LD_LIBRARY_PATH=/opt/albyhub/lib|' \
+        "$unit" > albyhub.service || exit 1
+
+    backupDir=$(sudo mktemp -d /opt/.albyhub-backup.XXXXXXXX) || exit 1
+    sudo cp -p "$unit" "$backupDir/albyhub.service" || exit 1
+    wasRunning=0
+    if systemctl is-active --quiet "$APPID"; then
+      wasRunning=1
+      sudo systemctl stop "$APPID" || exit 1
+    fi
+    if [ -e "/opt/$APPID" ] && ! sudo mv -T "/opt/$APPID" "$backupDir/release"; then
+      [ "$wasRunning" -eq 0 ] || sudo systemctl start "$APPID"
+      exit 1
+    fi
+    if ! sudo mv -T "$installDir" "/opt/$APPID" ||
+       ! sudo install -m 0644 albyhub.service "$unit" ||
+       ! sudo systemctl daemon-reload; then
+      if [ -e "/opt/$APPID" ]; then sudo mv -T "/opt/$APPID" "$backupDir/failed-release"; fi
+      if sudo test -d "$backupDir/release"; then sudo mv -T "$backupDir/release" "/opt/$APPID"; fi
+      sudo cp -p "$backupDir/albyhub.service" "$unit"
+      sudo systemctl daemon-reload
+      [ "$wasRunning" -eq 0 ] || sudo systemctl start "$APPID"
+      echo "# Alby Hub update failed. Previous unit and release were saved at $backupDir."
+      exit 1
+    fi
+    if [ "$wasRunning" -eq 1 ] && ! sudo systemctl start "$APPID"; then
+      echo "# Alby Hub $VERSION failed to start. Previous unit and release were saved at $backupDir."
+      exit 1
+    fi
+    echo "# Updated ${APPID} to ${VERSION}. Previous unit and release were saved at $backupDir."
+    exit 0
+  fi
+
   if ! sudo mv -T "$installDir" "/opt/$APPID" 2>/dev/null; then
     # A completed installation of this same release can be retried safely.
     if ! sudo cmp -s albyhub "/opt/$APPID/bin/albyhub" ||
