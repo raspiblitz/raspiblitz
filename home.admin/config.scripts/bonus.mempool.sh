@@ -30,6 +30,17 @@ verifyMempoolRelease() {
     "$PGPsigner" "$PGPpubkeyLink" "$PGPpubkeyFingerprint" "refs/tags/${pinnedVersion}"
 }
 
+buildMempoolFrontend() {
+  local heapLimit
+  local -a buildOptions=()
+  # The localized Angular build can exceed Node's default heap on small VMs.
+  heapLimit=$(sudo -u mempool node -p 'require("node:v8").getHeapStatistics().heap_size_limit') || return 1
+  if (( heapLimit < 3 * 1024 * 1024 * 1024 )); then
+    buildOptions+=(NODE_OPTIONS=--max-old-space-size=3072)
+  fi
+  sudo -u mempool NG_CLI_ANALYTICS=false "${buildOptions[@]}" npm run build
+}
+
 source /mnt/hdd/app-data/raspiblitz.conf 2>/dev/null
 
 # show info menu
@@ -168,7 +179,7 @@ if [ "$1" = "install" ]; then
     echo "FAIL - npm install did not run correctly, aborting"
     exit 1
   fi
-  if ! sudo -u mempool NG_CLI_ANALYTICS=false npm run build; then
+  if ! buildMempoolFrontend; then
     echo "FAIL - npm run build did not run correctly, aborting (1)"
     exit 1
   fi
@@ -503,7 +514,7 @@ if [ "$1" = "update" ]; then
       echo "FAIL - npm install did not run correctly, aborting"
       exit 1
     fi
-    if ! sudo -u mempool NG_CLI_ANALYTICS=false npm run build; then
+    if ! buildMempoolFrontend; then
       echo "FAIL - npm run build did not run correctly, aborting (4)"
       exit 1
     fi
