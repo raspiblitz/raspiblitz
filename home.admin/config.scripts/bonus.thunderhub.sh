@@ -1,7 +1,9 @@
 #!/bin/bash
 
 # https://github.com/apotdevin/thunderhub
-THUBVERSION="v0.13.31"
+THUBVERSION="v0.19.1"
+THUBCOMMIT="7c9f7354009040cacf51d544c951db809bcf984a"
+THUBREPOSITORY="https://github.com/apotdevin/thunderhub.git"
 
 # command info
 if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "-help" ]; then
@@ -12,9 +14,28 @@ if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "-help" ]; then
  exit 1
 fi
 
-PGPsigner="apotdevin"
+PGPsigner="web-flow"
 PGPpubkeyLink="https://github.com/${PGPsigner}.gpg"
-PGPpubkeyFingerprint="4403F1DFBE779457"
+PGPpubkeyFingerprint="968479A1AFF927E37D1A566BB5690EEEBB952194"
+
+checkoutThunderHubRelease() {
+  local releaseCommit
+  # GitHub signs this lightweight tag's target commit. Limit the accepted
+  # revision to the release reviewed by the ThunderHub maintainer.
+  releaseCommit=$(sudo -u thunderhub git rev-parse --verify "refs/tags/${THUBVERSION}^{commit}") || return 1
+  if [ "$releaseCommit" != "$THUBCOMMIT" ]; then
+    echo "# Unexpected commit for ThunderHub ${THUBVERSION}" >&2
+    return 1
+  fi
+  sudo -u thunderhub git checkout --detach "$THUBCOMMIT" || return 1
+  sudo -u thunderhub /home/admin/config.scripts/blitz.git-verify.sh \
+    "$PGPsigner" "$PGPpubkeyLink" "$PGPpubkeyFingerprint"
+}
+
+buildThunderHub() {
+  sudo -u thunderhub npm ci || return 1
+  sudo -u thunderhub npm run build
+}
 
 # check and load raspiblitz config
 # to know which network is running
@@ -78,9 +99,10 @@ Activate TOR to access the web interface from outside your local network.
   exit 0
 fi
 
-# stop services
-echo "making sure services are not running"
-sudo systemctl stop thunderhub 2>/dev/null
+if [ "$1" != "update" ]; then
+  echo "making sure services are not running"
+  sudo systemctl stop thunderhub 2>/dev/null
+fi
 
 
 # install (code & compile)
@@ -97,32 +119,16 @@ if [ "$1" = "install" ]; then
 
     # Preparations
     # check and install NodeJS
-    /home/admin/config.scripts/bonus.nodejs.sh on
+    /home/admin/config.scripts/bonus.nodejs.sh on || exit 1
 
     # create thunderhub user
     sudo adduser --system --group --home /home/thunderhub thunderhub
 
     # download and install
-    sudo -u thunderhub git clone https://github.com/apotdevin/thunderhub.git /home/thunderhub/thunderhub
+    sudo -u thunderhub git clone --branch "$THUBVERSION" "$THUBREPOSITORY" /home/thunderhub/thunderhub || exit 1
     cd /home/thunderhub/thunderhub || exit 1
-    # https://github.com/apotdevin/thunderhub/releases
-    sudo -u thunderhub git reset --hard $THUBVERSION
-
-    sudo -u thunderhub /home/admin/config.scripts/blitz.git-verify.sh "${PGPsigner}" "${PGPpubkeyLink}" "${PGPpubkeyFingerprint}" || exit 1
-
-    echo "Running npm install ..."
-    sudo rm -r /home/thunderhub/thunderhub/node_modules 2>/dev/null
-    if ! sudo -u thunderhub npm install; then
-      echo "FAIL - npm install did not run correctly, aborting"
-      echo "result='fail npm install '"
-      exit 1
-    fi
-
-    echo "# opt out of telemetry ..."
-    sudo -u thunderhub npx next telemetry disable
-
-    echo "# run build ..."
-    sudo -u thunderhub npm run build
+    checkoutThunderHubRelease || exit 1
+    buildThunderHub || exit 1
 
   exit 0
 fi
@@ -204,8 +210,6 @@ FETCH_FEES = false
 DISABLE_LINKS = true
 DISABLE_LNMARKETS = true
 NO_VERSION_CHECK = true
-# https://nextjs.org/telemetry#how-do-i-opt-out
-NEXT_TELEMETRY_DISABLED=1
 # disable balance sharing server side
 DISABLE_BALANCE_PUSHES = true
 
@@ -375,53 +379,21 @@ fi
 if [ "$1" = "update" ]; then
   echo "# UPDATING THUNDERHUB"
   cd /home/thunderhub/thunderhub || exit 1
-  # from https://github.com/apotdevin/thunderhub/blob/master/scripts/updateToLatest.sh
-  # fetch latest master
-  sudo -u thunderhub git fetch
-  # unset $1
-  set --
-  UPSTREAM=${1:-'@{u}'}
-  LOCAL=$(sudo -u thunderhub git rev-parse @)
-  REMOTE=$(sudo -u thunderhub git rev-parse "$UPSTREAM")
-
-  if [ $LOCAL = $REMOTE ]; then
-    TAG=$(sudo -u thunderhub git tag | sort -V | tail -1)
-    echo "# Up-to-date on version" $TAG
-  else
-    echo "# Pulling latest changes..."
-    sudo -u thunderhub git pull -p
-    echo "# Reset to the latest release tag"
-    TAG=$(git tag | sort -V | tail -1)
-    sudo -u thunderhub git reset --hard $TAG
-    sudo -u thunderhub /home/admin/config.scripts/blitz.git-verify.sh \
-     "${PGPsigner}" "${PGPpubkeyLink}" "${PGPpubkeyFingerprint}" || exit 1
-
-    # install deps
-    echo "# Installing dependencies..."
-    sudo -u thunderhub npm install --quiet --yes
-    if ! [ $? -eq 0 ]; then
-        echo "# FAIL - npm install did not run correctly, aborting"
-        exit 1
-    fi
-
-    # opt out of telemetry
-    echo "# opt out of telemetry .. "
-    sudo -u thunderhub npx next telemetry disable
-
-    # disable balance sharing server side
-    /home/admin/config.scripts/blitz.conf.sh set blitzapi "on" /home/admin/raspiblitz.info
-
-    # build nextjs
-    echo "# Building application..."
-    sudo -u thunderhub npm run build
-
-    echo "# Updated to version" $TAG
+  localVersion=$(sudo -u thunderhub git describe --tags --exact-match 2>/dev/null || true)
+  if [[ "$localVersion" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+    [ "$localVersion" != "$THUBVERSION" ] &&
+    [ "$(printf '%s\n' "$localVersion" "$THUBVERSION" | sort -V | tail -1)" = "$localVersion" ]; then
+    echo "# ThunderHub ${localVersion} is newer than ${THUBVERSION}"
+    exit 0
   fi
-
-  echo "# Updated to the release in https://github.com/apotdevin/thunderhub"
-  echo
-  echo "# Starting the ThunderHub service ... *** "
-  sudo systemctl start thunderhub
+  sudo -u thunderhub git fetch --no-tags "$THUBREPOSITORY" \
+    "refs/tags/${THUBVERSION}:refs/tags/${THUBVERSION}" || exit 1
+  checkoutThunderHubRelease || exit 1
+  sudo systemctl stop thunderhub || exit 1
+  # The Nest app still loads .env.local, including ACCOUNT_CONFIG_PATH.
+  buildThunderHub || exit 1
+  sudo systemctl start thunderhub || exit 1
+  echo "# Updated ThunderHub to ${THUBVERSION}"
 
   exit 0
 fi
