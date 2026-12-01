@@ -1,8 +1,8 @@
 variable "pack" { default = "lean" }
 variable "github_user" { default = "raspiblitz" }
 variable "branch" { default = "dev" }
-variable "image_link" { default = "https://downloads.raspberrypi.org/raspios_arm64/images/raspios_arm64-2025-05-13/2025-05-13-raspios-bookworm-arm64.img.xz" }
-variable "image_checksum" { default = "1162c2a47c2ebda34c7ebeafc4afb71910a05b368d0721ae3736928e60ba5047" }
+variable "image_link" { default = "https://downloads.raspberrypi.org/raspios_oldstable_arm64/images/raspios_oldstable_arm64-2026-12-01/2026-12-01-raspios-bookworm-arm64.img.xz" }
+variable "image_checksum" { default = "c9757280ad6bd56a6fa9f5ee0b6d1fa7f1cfe88b0e1a331c01d7ef168c0b199b" }
 variable "image_size" { default = "24G" }
 
 source "arm" "raspiblitz-arm64-rpi" {
@@ -17,8 +17,8 @@ source "arm" "raspiblitz-arm64-rpi" {
     filesystem   = "vfat"
     mountpoint   = "/boot"
     name         = "boot"
-    size         = "256M"
-    start_sector = "8192"
+    size         = "512M"
+    start_sector = "16384"
     type         = "c"
   }
   image_partitions {
@@ -26,7 +26,7 @@ source "arm" "raspiblitz-arm64-rpi" {
     mountpoint   = "/"
     name         = "root"
     size         = "0"
-    start_sector = "532480"
+    start_sector = "1064960"
     type         = "83"
   }
   image_path                   = "raspiblitz-arm64-rpi-${var.pack}.img"

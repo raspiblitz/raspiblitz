@@ -14,7 +14,9 @@ sudo apt install -y \
   wget \
   curl \
   ca-certificates \
+  gnupg \
   dosfstools \
+  e2fsprogs \
   fdisk \
   gdisk \
   kpartx \
@@ -62,11 +64,19 @@ echo "# Setting the variables: $*"
 # running from the ci/arm64-rpi/packer-builder-arm directory
 source ../../set_variables.sh
 set_variables "$@"
+read -r -a build_vars <<< "$vars"
+if [[ " $vars " != *' -var image_link='* ]]; then
+  # Raspberry Pi OS enables the ext4 orphan_file feature.
+  if ! dpkg --compare-versions "$(dpkg-query -W -f='${Version}' e2fsprogs)" ge 1.47; then
+    echo "The default Bookworm image requires e2fsprogs 1.47 or newer." >&2
+    exit 1
+  fi
+  image=$(bash ../verify-base-image.sh "$PWD/../.packer-verified") || exit 1
+  build_vars+=(-var "image_link=file://$image")
+fi
 
 cp ../build.arm64-rpi.pkr.hcl ./
 cp ../build.raspiblitz.sh ./
 
 echo -e "\n# Build the image"
-command="packer build ${vars} build.arm64-rpi.pkr.hcl"
-echo "# Running: $command"
-$command || exit 1
+packer build "${build_vars[@]}" build.arm64-rpi.pkr.hcl
