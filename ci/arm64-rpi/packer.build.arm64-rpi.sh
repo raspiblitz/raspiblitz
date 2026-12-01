@@ -12,7 +12,8 @@ fi
 
 # build the image in docker
 echo -e "\nBuild the image..."
-# from https://hub.docker.com/r/mkaczanowski/packer-builder-arm/tags
+# The Ubuntu 24.04 image provides e2fsprogs with orphan_file support.
+# https://github.com/mkaczanowski/packer-plugin-builder-arm/blob/a008b9d7857a249218bd20ed7afcf197be87c509/docker/Dockerfile
 docker run --rm --privileged -v /dev:/dev -v "$PWD:/build" \
-  mkaczanowski/packer-builder-arm@sha256:0ff8ce0cf33e37be6c351c8bcb2643835c7f3525b7f591808b91c04238d45695 \
+  mkaczanowski/packer-builder-arm@sha256:10ab5776e48a46c53b9791ae8a0d67229a1de312c37769b67b25ab453574b79f \
   build "${build_vars[@]}" build.arm64-rpi.pkr.hcl

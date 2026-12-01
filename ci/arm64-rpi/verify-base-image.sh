@@ -7,7 +7,7 @@ url=https://downloads.raspberrypi.org/raspios_oldstable_arm64/images/raspios_old
 sha256=c9757280ad6bd56a6fa9f5ee0b6d1fa7f1cfe88b0e1a331c01d7ef168c0b199b
 primary=F4AADD86C4687D69AE04543E796C114AD12B2292
 signer=A1CAF182838106A012274F5F18215E13B0FD02F5
-keyfile="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/raspberry-pi-downloads.asc"
+keyfile="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/raspberry-pi-downloads.gpg"
 # Raspberry Pi's Downloads Signing Key rotation:
 # https://forums.raspberrypi.com/viewtopic.php?t=394045
 
