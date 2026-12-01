@@ -1,11 +1,14 @@
 #!/bin/bash
 
-# NOTICE: Faraday is now part of the 'bonus.lit.sh' bundle
+# NOTICE: Loop is also part of the 'bonus.lit.sh' bundle.
 # this single install script will still be available for now
 # but main focus for the future development should be on LIT
 
-# https://github.com/lightninglabs/loop/releases-
-pinnedVersion="v0.15.0-beta"
+# https://github.com/lightninglabs/loop/releases
+pinnedVersion="v0.36.0-beta"
+pinnedCommit="74996ff06efacf838cbfee19223e49b50aaf8d55"
+loopRepository="https://github.com/lightninglabs/loop.git"
+goVersion="1.27.3"
 
 # command info
 if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "-help" ]; then
@@ -25,19 +28,53 @@ Type 'loop' again to see the available options.
   exit 0
 fi
 
-# releases are creatd on GitHub
-PGPsigner="web-flow"
-PGPpubkeyLink="https://github.com/${PGPsigner}.gpg"
-PGPpubkeyFingerprint="(4AEE18F83AFDEB23|B5690EEEBB952194)"
+checkoutLoopRelease() {
+  local releaseCommit
+  releaseCommit=$(sudo -u loop git rev-parse --verify "refs/tags/${pinnedVersion}^{commit}") || return 1
+  if [ "$releaseCommit" != "$pinnedCommit" ]; then
+    echo "# Unexpected commit for Loop ${pinnedVersion}" >&2
+    return 1
+  fi
+  # Authenticate Alex Bosworth's release tag as well as the GitHub-signed source commit.
+  sudo -u loop /home/admin/config.scripts/blitz.git-verify.sh \
+    alexbosworth https://github.com/alexbosworth.gpg \
+    DE23E73BFA8A0AD5587D2FCDE80D2F3F311FD87E "refs/tags/${pinnedVersion}" || return 1
+  sudo -u loop git checkout --detach "$pinnedCommit" || return 1
+  sudo -u loop /home/admin/config.scripts/blitz.git-verify.sh \
+    web-flow https://github.com/web-flow.gpg 968479A1AFF927E37D1A566BB5690EEEBB952194
+}
 
-# TODO download with .tar.gz
-#PGPsigner="alexbosworth"
-#PGPpubkeyLink="https://github.com/${PGPsigner}.gpg"
-#PGPpubkeyFingerprint="E80D2F3F311FD87E"
+buildLoopRelease() (
+  local arch checksum archive toolchain stage
+  case "$(dpkg --print-architecture)" in
+    amd64) arch=amd64; checksum=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40 ;;
+    arm64) arch=arm64; checksum=a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49 ;;
+    armhf) arch=armv6l; checksum=d6f4e11dd7157030d7ac11c51c8f73201a2db932d593c3106b1da11cc32bfdf8 ;;
+    *) echo "# Unsupported Loop build architecture" >&2; exit 1 ;;
+  esac
+  # Loop's go.mod requires Go 1.27.3. Keep this toolchain scoped to Loop.
+  toolchain="/home/loop/.cache/raspiblitz/go${goVersion}"
+  stage=$(sudo -u loop mktemp -d /home/loop/loop-build.XXXXXX) || exit 1
+  trap 'sudo -u loop rm -rf -- "$stage"' EXIT
+  if ! sudo -u loop test -x "$toolchain/bin/go"; then
+    archive="$stage/go${goVersion}.linux-${arch}.tar.gz"
+    sudo -u loop curl -fsSL "https://dl.google.com/go/${archive##*/}" -o "$archive" || exit 1
+    printf '%s  %s\n' "$checksum" "$archive" | sudo -u loop sha256sum --check || exit 1
+    sudo -u loop tar -xzf "$archive" -C "$stage" || exit 1
+    sudo -u loop mkdir -p "${toolchain%/*}" || exit 1
+    sudo -u loop mv -T "$stage/go" "$toolchain" || exit 1
+  fi
+  cd /home/loop/loop/cmd || exit 1
+  sudo -u loop env -u GOROOT -u GOPATH GOTOOLCHAIN=local GOTMPDIR="$stage" GOBIN="$stage" \
+    "$toolchain/bin/go" install ./... || exit 1
+  sudo -u loop install -d /home/loop/go/bin || exit 1
+  sudo -u loop install -m 0755 -t /home/loop/go/bin "$stage/loop" "$stage/loopd"
+)
 
-# stop services
-echo "making sure the loopd.service is not running"
-sudo systemctl stop loopd 2>/dev/null
+if [ "$1" != "update" ]; then
+  echo "making sure the loopd.service is not running"
+  sudo systemctl stop loopd 2>/dev/null
+fi
 
 # switch on
 if [ "$1" = "1" ] || [ "$1" = "on" ]; then
@@ -45,12 +82,6 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
   
   isInstalled=$(sudo ls /etc/systemd/system/loopd.service 2>/dev/null | grep -c 'loopd.service')
   if [ ${isInstalled} -eq 0 ]; then
-
-    # install Go
-    /home/admin/config.scripts/bonus.go.sh on
-    
-    # get Go vars
-    source /etc/profile
 
     # create dedicated user
     sudo adduser --system --group --home /home/loop loop
@@ -74,14 +105,11 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
     sudo chown loop:loop -R /mnt/hdd/app-data/.loop
 
     # install from source
-    cd /home/loop
-    sudo -u loop git clone https://github.com/lightninglabs/loop.git
-    cd /home/loop/loop
-    sudo -u loop git reset --hard $pinnedversion
-    sudo -u loop /home/admin/config.scripts/blitz.git-verify.sh \
-     "${PGPsigner}" "${PGPpubkeyLink}" "${PGPpubkeyFingerprint}" || exit 1
-    cd /home/loop/loop/cmd
-    sudo -u loop /usr/local/go/bin/go install ./... || exit 1
+    cd /home/loop || exit 1
+    sudo -u loop git clone --branch "$pinnedVersion" "$loopRepository" || exit 1
+    cd /home/loop/loop || exit 1
+    checkoutLoopRelease || exit 1
+    buildLoopRelease || exit 1
 
     # sync all macaroons and unix groups for access
     /home/admin/config.scripts/lnd.credentials.sh sync "${chain:-main}net"
@@ -185,49 +213,23 @@ fi
 # update
 if [ "$1" = "update" ]; then
   echo "# Updating Loop "
-  cd /home/loop/loop
-  # from https://github.com/apotdevin/thunderhub/blob/master/scripts/updateToLatest.sh
-  # fetch latest master
-  sudo -u loop git fetch
-  # unset $1
-  set --
-  UPSTREAM=${1:-'@{u}'}
-  LOCAL=$(git rev-parse @)
-  REMOTE=$(git rev-parse "$UPSTREAM")
-
-  if [ $LOCAL = $REMOTE ]; then
-    TAG=$(git tag | sort -V | tail -1)
-    echo "# You are up-to-date on version" $TAG
-  else
-    echo "# Pulling the latest changes..."
-    sudo -u loop git pull -p
-    echo "# Reset to the latest release tag"
-    TAG=$(git tag | sort -V | tail -1)
-    sudo -u loop git reset --hard $TAG
-    sudo -u loop /home/admin/config.scripts/blitz.git-verify.sh \
-     "${PGPsigner}" "${PGPpubkeyLink}" "${PGPpubkeyFingerprint}" || exit 1
-    echo "# Updating ..."
-    # install to /home/loop/go/bin/
-    cd /home/loop/loop/cmd
-    sudo -u loop /usr/local/go/bin/go install ./... || exit 1
-    isInstalled=$(sudo -u loop /home/loop/go/bin/loop  | grep -c loop)
-    if [ ${isInstalled} -gt 0 ]; then
-      TAG=$(git tag | sort -V | tail -1)
-      echo "# Updated to version" $TAG
-    else
-      echo "# Failed to install Lightning Loop "
-      exit 1
-    fi
+  cd /home/loop/loop || exit 1
+  localVersion=$(sudo -u loop git describe --tags --exact-match 2>/dev/null || true)
+  if [[ "$localVersion" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta)?$ ]] &&
+    [ "$localVersion" != "$pinnedVersion" ] &&
+    [ "$(printf '%s\n' "$localVersion" "$pinnedVersion" | sort -V | tail -1)" = "$localVersion" ]; then
+    echo "# Loop ${localVersion} is newer than ${pinnedVersion}"
+    exit 0
   fi
-
-  echo "# At the latest in https://github.com/lightninglabs/loop/releases/"
-  echo ""
-  echo "# Starting the loopd.service ..."
-  sudo systemctl start loopd
+  sudo -u loop git fetch --no-tags "$loopRepository" \
+    "refs/tags/${pinnedVersion}:refs/tags/${pinnedVersion}" || exit 1
+  checkoutLoopRelease || exit 1
+  buildLoopRelease || exit 1
+  sudo systemctl restart loopd || exit 1
+  echo "# Updated Loop to ${pinnedVersion}"
   exit 0
 fi
 
 echo "# FAIL - Unknown Parameter $1"
 echo "# may need reboot to run normal again"
 exit 1
-  
