@@ -65,7 +65,7 @@ buildLoopRelease() (
     sudo -u loop mv -T "$stage/go" "$toolchain" || exit 1
   fi
   cd /home/loop/loop/cmd || exit 1
-  sudo -u loop env -u GOROOT -u GOPATH GOTOOLCHAIN=local GOBIN="$stage" \
+  sudo -u loop env -u GOROOT -u GOPATH GOTOOLCHAIN=local GOTMPDIR="$stage" GOBIN="$stage" \
     "$toolchain/bin/go" install ./... || exit 1
   sudo -u loop install -d /home/loop/go/bin || exit 1
   sudo -u loop install -m 0755 -t /home/loop/go/bin "$stage/loop" "$stage/loopd"
