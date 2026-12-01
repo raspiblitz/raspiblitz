@@ -2,7 +2,9 @@
 
 # https://github.com/mempool/mempool
 
-pinnedVersion="v3.2.1"
+pinnedVersion="v3.3.2"
+pinnedCommit="9b75f724f8002fdb78d6e6e5ba004cc75b06bf51"
+mempoolRepository="https://github.com/mempool/mempool.git"
 
 # command info
 if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "-help" ]; then
@@ -13,9 +15,31 @@ if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "-help" ]; then
   exit 1
 fi
 
-PGPsigner="wiz"
-PGPpubkeyLink="https://github.com/wiz.gpg"
-PGPpubkeyFingerprint="A394E332255A6173"
+PGPsigner="mononaut"
+PGPpubkeyLink="https://github.com/mononaut.gpg"
+PGPpubkeyFingerprint="523B596A78BB8495AA2EC45ABFD16BE592A9CD8D"
+
+verifyMempoolRelease() {
+  local releaseCommit
+  releaseCommit=$(sudo -u mempool git rev-parse --verify "refs/tags/${pinnedVersion}^{commit}") || return 1
+  if [ "$releaseCommit" != "$pinnedCommit" ]; then
+    echo "# Unexpected commit for Mempool ${pinnedVersion}" >&2
+    return 1
+  fi
+  sudo -u mempool /home/admin/config.scripts/blitz.git-verify.sh \
+    "$PGPsigner" "$PGPpubkeyLink" "$PGPpubkeyFingerprint" "refs/tags/${pinnedVersion}"
+}
+
+buildMempoolFrontend() {
+  local heapLimit
+  local -a buildOptions=()
+  # The localized Angular build can exceed Node's default heap on small VMs.
+  heapLimit=$(sudo -u mempool node -p 'require("node:v8").getHeapStatistics().heap_size_limit') || return 1
+  if (( heapLimit < 3 * 1024 * 1024 * 1024 )); then
+    buildOptions+=(NODE_OPTIONS=--max-old-space-size=3072)
+  fi
+  sudo -u mempool NG_CLI_ANALYTICS=false "${buildOptions[@]}" npm run build
+}
 
 source /mnt/hdd/app-data/raspiblitz.conf 2>/dev/null
 
@@ -109,9 +133,11 @@ if [ "$1" = "status" ]; then
   exit 0
 fi
 
-# stop service
-echo "# making sure services are not running"
-sudo systemctl stop mempool 2>/dev/null
+# The updater checks the release before stopping the service.
+if [ "$1" != "update" ]; then
+  echo "# making sure services are not running"
+  sudo systemctl stop mempool 2>/dev/null
+fi
 
 # install (code & compile)
 if [ "$1" = "install" ]; then
@@ -140,24 +166,20 @@ if [ "$1" = "install" ]; then
 
   # install mempool
   cd /home/mempool || exit 1
-  sudo -u mempool git clone https://github.com/mempool/mempool.git
+  sudo -u mempool git clone --branch "$pinnedVersion" "$mempoolRepository" || exit 1
   cd mempool || exit 1
-  sudo -u mempool git reset --hard $pinnedVersion
-  sudo -u mempool /home/admin/config.scripts/blitz.git-verify.sh "${PGPsigner}" "${PGPpubkeyLink}" "${PGPpubkeyFingerprint}" || exit 1
+  verifyMempoolRelease || exit 1
 
   echo "# npm install for mempool explorer (frontend)"
 
   cd frontend || exit 1
 
-  # patch to fix #5122 - remove on next mempool update because they fixed it
-  sudo -u mempool sed -i '/^function download(filename, url) {/a\  if (!url) return;' sync-assets.js
-  # end patch
-
-  if ! sudo -u mempool NG_CLI_ANALYTICS=false npm ci; then
+  # the v3.3 frontend lockfile needs npm 11 (Node 22 ships npm 10)
+  if ! sudo -u mempool NG_CLI_ANALYTICS=false npx -y npm@11 ci; then
     echo "FAIL - npm install did not run correctly, aborting"
     exit 1
   fi
-  if ! sudo -u mempool NG_CLI_ANALYTICS=false npm run build; then
+  if ! buildMempoolFrontend; then
     echo "FAIL - npm run build did not run correctly, aborting (1)"
     exit 1
   fi
@@ -448,24 +470,31 @@ if [ "$1" = "update" ]; then
 
   cd /home/mempool/mempool || exit 1
 
-  localVersion=$(sudo -u mempool git describe --tag)
-  updateVersion=$(curl --header "X-GitHub-Api-Version:2022-11-28" -s https://api.github.com/repos/mempool/mempool/releases/latest | grep tag_name | head -1 | cut -d '"' -f4)
-
-  if [ $localVersion = $updateVersion ]; then
-    echo "***  You are up-to-date on version $localVersion ***"
-    sudo systemctl restart mempool 2>/dev/null
-    echo "***  Restarting Mempool  ***"
-  else
-    # Preserve Config
-    sudo cp backend/mempool-config.json /home/admin
-
-    sudo -u mempool git fetch
-    sudo -u mempool git checkout $updateVersion
+  localVersion=$(sudo -u mempool git describe --tags --exact-match 2>/dev/null || true)
+  if [[ "$localVersion" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+    [ "$localVersion" != "$pinnedVersion" ] &&
+    [ "$(printf '%s\n' "$localVersion" "$pinnedVersion" | sort -V | tail -1)" = "$localVersion" ]; then
+    echo "# Mempool ${localVersion} is newer than ${pinnedVersion}"
+    exit 0
+  fi
+  sudo -u mempool git fetch --no-tags "$mempoolRepository" \
+    "refs/tags/${pinnedVersion}:refs/tags/${pinnedVersion}" || exit 1
+  verifyMempoolRelease || exit 1
+  sudo systemctl stop mempool || exit 1
+  (
+    set -o pipefail
+    # drop the old install-time sync-assets.js patch (#5122), it blocks the checkout
+    sudo -u mempool git restore -- frontend/sync-assets.js || exit 1
+    # backend/mempool-config.json is local to the installation.
+    sudo -u mempool git checkout --detach "$pinnedCommit" || exit 1
 
     echo "# npm install for mempool explorer (backend)"
 
     echo "# install Rust for mempool"
-    sudo -u mempool curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sudo -u mempool sh -s -- -y
+    if [ ! -x /home/mempool/.cargo/bin/cargo ]; then
+      sudo -u mempool curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+        sudo -u mempool sh -s -- -y || exit 1
+    fi
 
     cd /home/mempool/mempool/backend/ || exit 1
     if ! sudo -u mempool NG_CLI_ANALYTICS=false PATH=$PATH:/home/mempool/.cargo/bin npm ci; then
@@ -480,41 +509,27 @@ if [ "$1" = "update" ]; then
     echo "# npm install for mempool explorer (frontend)"
 
     cd ../frontend || exit 1
-    if ! sudo -u mempool NG_CLI_ANALYTICS=false npm ci; then
+    # the v3.3 frontend lockfile needs npm 11 (Node 22 ships npm 10)
+    if ! sudo -u mempool NG_CLI_ANALYTICS=false npx -y npm@11 ci; then
       echo "FAIL - npm install did not run correctly, aborting"
       exit 1
     fi
-    if ! sudo -u mempool NG_CLI_ANALYTICS=false npm run build; then
+    if ! buildMempoolFrontend; then
       echo "FAIL - npm run build did not run correctly, aborting (4)"
       exit 1
     fi
 
-    sudo mv /home/admin/mempool-config.json /home/mempool/mempool/backend/mempool-config.json
-    sudo chown mempool:mempool /home/mempool/mempool/backend/mempool-config.json
-
     # Restore frontend files
     cd /home/mempool/mempool/frontend || exit 1
-    sudo rsync -I -av --delete dist/mempool/ /var/www/mempool/
+    sudo rsync -I -av --delete dist/mempool/ /var/www/mempool/ || exit 1
     sudo chown -R www-data:www-data /var/www/mempool
+  ) || exit 1
 
-    cd /home/mempool/mempool || exit 1
-
-    # Remove useless deps
-    echo "Removing unnecessary modules..."
-    sudo -u mempool npm prune --production
-
-    echo "***  Restarting Mempool  ***"
-    sudo systemctl start mempool
-  fi
-
-  # check for error
-  isDead=$(sudo systemctl status mempool | grep -c 'inactive (dead)')
-  if [ ${isDead} -eq 1 ]; then
+  if ! sudo systemctl start mempool || ! sudo systemctl is-active --quiet mempool; then
     echo "error='Mempool service start failed'"
     exit 1
-  else
-    echo "***  Mempool version ${updateVersion} now running  ***"
   fi
+  echo "***  Mempool version ${pinnedVersion} now running  ***"
   exit 0
 fi
 
