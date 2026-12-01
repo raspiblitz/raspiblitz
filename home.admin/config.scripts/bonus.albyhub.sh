@@ -7,7 +7,7 @@
 APPID="albyhub" # one-word lower-case no-specials
 
 # https://github.com/getAlby/hub/releases
-VERSION="1.20.0"
+VERSION="1.24.8"
 
 # port numbers the app should run on
 # delete if not an web app
@@ -20,6 +20,7 @@ PORT_TOR_SSL="8032"
 if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "-help" ]; then
   echo "# bonus.${APPID}.sh status            -> status information (key=value)"
   echo "# bonus.${APPID}.sh install           -> install the app"
+  echo "# bonus.${APPID}.sh update            -> install the verified release for an existing service"
   echo "# bonus.${APPID}.sh uninstall         -> uninstall the app"
   echo "# bonus.${APPID}.sh on                -> activate the app"
   echo "# bonus.${APPID}.sh off [delete-data] -> deactivate the app"
@@ -148,47 +149,110 @@ fi
 # INSTALL
 ##########################
 
-if [ "$1" = "install" ]; then
+if [ "$1" = "install" ] || [ "$1" = "update" ]; then
 
   echo "# Installing ${APPID} ..."
 
-  echo "# create user"
-  sudo adduser --system --group --shell /bin/bash --home /home/${APPID} ${APPID} || exit 1
-  sudo -u ${APPID} cp -r /etc/skel/. /home/${APPID}/
+  case "${cpu}" in
+    aarch64) arch=aarch64; digest=586eda3dd84b6b1c79e1a97cb72810ef24caf468bc64ca0e941d5c33c85bfd44 ;;
+    x86_64) arch=x86_64; digest=9515dd4bc3b2b32878fac0171d711c1d61e19a06af9636123144a2351fcbb338 ;;
+    *) echo "error='Unsupported Alby Hub architecture'"; exit 1 ;;
+  esac
+  asset="albyhub-Server-Linux-${arch}.tar.bz2"
+  release="https://github.com/getAlby/hub/releases/download/v${VERSION}"
+  signer=5D92185938E6DBF893DCCC5BA5EABD8835092B08
+  # The archive and extracted binaries can exceed the available space in a RAM-backed /tmp.
+  stage=$(mktemp -d /home/admin/.albyhub-release.XXXXXXXX) || exit 1
+  trap 'rm -rf -- "$stage"' EXIT
+  cd "$stage" || exit 1
+  mkdir -m 700 gnupg || exit 1
+  get() { wget --https-only --timeout=30 --tries=2 -O "$1" "$2"; }
 
-  echo "# add use to special groups"
-  sudo /usr/sbin/usermod --append --groups lndadmin ${APPID}
-
-  # use new app user home as install directory
-  cd /home/${APPID}
-
-  # download Alby Hub
-  if [ ${cpu} == "aarch64" ]; then
-    echo "# Downloading Alby Hub for aarch64"
-    sudo wget -O albyhub-server.tar.bz2 https://github.com/getAlby/hub/releases/download/v$VERSION/albyhub-Server-Linux-aarch64.tar.bz2
-  else
-    echo "# Downloading Alby Hub for x86"
-    sudo wget -O albyhub-server.tar.bz2 https://github.com/getAlby/hub/releases/download/v$VERSION/albyhub-Server-Linux-x86_64.tar.bz2
-  fi
-
-  # extract archives
-  sudo tar -xvf albyhub-server.tar.bz2
-  if [[ $? -ne 0 ]]; then
-    echo "# Failed to download & unpack Alby Hub"
-    echo "error='download & unpack failed'"
+  if ! get publisher.asc "https://raw.githubusercontent.com/getAlby/hub/v${VERSION}/scripts/keys/rolznz.asc" ||
+     ! get manifest.txt "$release/manifest.txt" || ! get manifest.txt.asc "$release/manifest.txt.asc" ||
+     ! gpg --homedir "$stage/gnupg" --batch --import publisher.asc ||
+     ! gpg --homedir "$stage/gnupg" --batch --status-fd 1 --verify manifest.txt.asc manifest.txt > signature.status ||
+     ! awk -v fp="$signer" '$1 == "[GNUPG:]" && $2 ~ /^(NEWSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|BADSIG|ERRSIG)$/ { good=0 }
+       $1 == "[GNUPG:]" && $2 == "GOODSIG" { good=1 }
+       $1 == "[GNUPG:]" && $2 == "VALIDSIG" && good && ($3 == fp || $NF == fp) { ok=1 }
+       END { exit !ok }' signature.status ||
+     ! awk -v name="./$asset" -v hash="$digest" '$2 == name { count++; matched=($1 == hash) } END { exit !(count == 1 && matched) }' manifest.txt ||
+     ! get "$asset" "$release/$asset" ||
+     ! printf '%s  %s\n' "$digest" "$asset" | sha256sum --check --status; then
+    echo "error='Alby Hub release verification failed'"
     exit 1
   fi
 
-  # cleanup
-  sudo rm -f albyhub-server.tar.bz2
+  # Install only the two regular files shipped in the signed Linux archive.
+  tar -xOjf "$asset" ./lib/libldk_node.so > libldk_node.so &&
+    tar -xOjf "$asset" ./bin/albyhub > albyhub &&
+    test -s libldk_node.so && test -s albyhub || exit 1
 
-  # set permissions
-  sudo chmod -R 755 /home/${APPID}/lib
-  sudo chown -R root:root /home/${APPID}/lib
+  if ! id -u "$APPID" >/dev/null 2>&1; then
+    sudo adduser --system --group --shell /bin/bash --home "/home/$APPID" "$APPID" || exit 1
+    sudo -u "$APPID" cp -r /etc/skel/. "/home/$APPID/" || exit 1
+  fi
+  sudo /usr/sbin/usermod --append --groups lndadmin "$APPID" || exit 1
+  # Stage on the destination filesystem so the binary and library appear together.
+  installDir=$(sudo mktemp -d /opt/.albyhub-install.XXXXXXXX) || exit 1
+  trap 'rm -rf -- "$stage"; sudo rm -rf -- "$installDir"' EXIT
+  sudo install -d -m 0755 "$installDir/bin" "$installDir/lib" &&
+    sudo install -m 0644 libldk_node.so "$installDir/lib/libldk_node.so" &&
+    sudo install -m 0755 albyhub "$installDir/bin/albyhub" &&
+    sudo chmod 0755 "$installDir" || exit 1
 
-  # make libs available
-  echo "/home/${APPID}/lib" | sudo tee /etc/ld.so.conf.d/${APPID}.conf
-  sudo ldconfig
+  if [ "$1" = "update" ]; then
+    unit="/etc/systemd/system/${APPID}.service"
+    if [ "$(systemctl show "$APPID" --property=FragmentPath --value)" != "$unit" ] ||
+       [ -n "$(systemctl show "$APPID" --property=DropInPaths --value)" ] ||
+       ! grep -Eq '^ExecStart=/(home|opt)/albyhub/bin/albyhub$' "$unit" ||
+       ! grep -Eq '^Environment=LD_LIBRARY_PATH=/(home|opt)/albyhub/lib$' "$unit"; then
+      echo "error='Alby Hub update needs a standard RaspiBlitz service unit'"
+      exit 1
+    fi
+
+    sed -e 's|^ExecStart=/home/albyhub/bin/albyhub$|ExecStart=/opt/albyhub/bin/albyhub|' \
+        -e 's|^Environment=LD_LIBRARY_PATH=/home/albyhub/lib$|Environment=LD_LIBRARY_PATH=/opt/albyhub/lib|' \
+        "$unit" > albyhub.service || exit 1
+
+    backupDir=$(sudo mktemp -d /opt/.albyhub-backup.XXXXXXXX) || exit 1
+    sudo cp -p "$unit" "$backupDir/albyhub.service" || exit 1
+    wasRunning=0
+    if systemctl is-active --quiet "$APPID"; then
+      wasRunning=1
+      sudo systemctl stop "$APPID" || exit 1
+    fi
+    if [ -e "/opt/$APPID" ] && ! sudo mv -T "/opt/$APPID" "$backupDir/release"; then
+      [ "$wasRunning" -eq 0 ] || sudo systemctl start "$APPID"
+      exit 1
+    fi
+    if ! sudo mv -T "$installDir" "/opt/$APPID" ||
+       ! sudo install -m 0644 albyhub.service "$unit" ||
+       ! sudo systemctl daemon-reload; then
+      if [ -e "/opt/$APPID" ]; then sudo mv -T "/opt/$APPID" "$backupDir/failed-release"; fi
+      if sudo test -d "$backupDir/release"; then sudo mv -T "$backupDir/release" "/opt/$APPID"; fi
+      sudo cp -p "$backupDir/albyhub.service" "$unit"
+      sudo systemctl daemon-reload
+      [ "$wasRunning" -eq 0 ] || sudo systemctl start "$APPID"
+      echo "# Alby Hub update failed. Previous unit and release were saved at $backupDir."
+      exit 1
+    fi
+    if [ "$wasRunning" -eq 1 ] && ! sudo systemctl start "$APPID"; then
+      echo "# Alby Hub $VERSION failed to start. Previous unit and release were saved at $backupDir."
+      exit 1
+    fi
+    echo "# Updated ${APPID} to ${VERSION}. Previous unit and release were saved at $backupDir."
+    exit 0
+  fi
+
+  if ! sudo mv -T "$installDir" "/opt/$APPID" 2>/dev/null; then
+    # A completed installation of this same release can be retried safely.
+    if ! sudo cmp -s albyhub "/opt/$APPID/bin/albyhub" ||
+       ! sudo cmp -s libldk_node.so "/opt/$APPID/lib/libldk_node.so"; then
+      echo "error='Existing Alby Hub installation differs from the verified release'"
+      exit 1
+    fi
+  fi
 
   echo "# Install ${APPID} done"
   exit 0
@@ -214,10 +278,14 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
   fi
 
   # check if code is already installed
-  isInstalled=$(compgen -u | grep -c ${APPID})
-  if [ "${isInstalled}" == "0" ]; then
-    echo "# Installing code base & dependencies first .."
+  # An older fatpack may already have the application in its service home.
+  if [ -x "/opt/$APPID/bin/albyhub" ] && [ -f "/opt/$APPID/lib/libldk_node.so" ]; then
+    appDir="/opt/$APPID"
+  elif [ -x "/home/$APPID/bin/albyhub" ] && [ -f "/home/$APPID/lib/libldk_node.so" ]; then
+    appDir="/home/$APPID"
+  else
     /home/admin/config.scripts/bonus.albyhub.sh install || { echo "error='install failed'"; exit 1; }
+    appDir="/opt/$APPID"
   fi
 
   echo "# ACTIVATE Alby-Hub"
@@ -255,9 +323,10 @@ RestartSec=1
 User=${APPID}
 ExecStartPre=-/home/admin/config.scripts/bonus.${APPID}.sh prestart
 EnvironmentFile=${ENVFILE}
-ExecStart=/home/${APPID}/bin/${APPID}
+Environment=LD_LIBRARY_PATH=${appDir}/lib
+ExecStart=${appDir}/bin/${APPID}
 # Hack to ensure Alby Hub never uses more than 90% CPU
-CPUQuota=90%sudo
+CPUQuota=90%
 
 [Install]
 WantedBy=multi-user.target
@@ -403,15 +472,18 @@ fi
 
 if [ "$1" = "uninstall" ]; then
 
-  isActive=$(sudo ls /etc/systemd/system/${APPID}.service 2>/dev/null | grep -c '${APPID}.service')
+  isActive=$(sudo ls /etc/systemd/system/${APPID}.service 2>/dev/null | grep -c "${APPID}.service")
   if [ "${isActive}" != "0" ]; then
     echo "# cannot uninstall if still 'on'"
     exit 1
   fi
 
   # remove libraries again
-  sudo rm /etc/ld.so.conf.d/albyhub.conf
-  sudo ldconfig
+  if [ -f /etc/ld.so.conf.d/albyhub.conf ]; then
+    sudo rm /etc/ld.so.conf.d/albyhub.conf && sudo ldconfig || exit 1
+  fi
+  sudo rm -f /opt/albyhub/bin/albyhub /opt/albyhub/lib/libldk_node.so
+  sudo rmdir --ignore-fail-on-non-empty /opt/albyhub/bin /opt/albyhub/lib /opt/albyhub 2>/dev/null || true
 
   # nuke user
   sudo userdel -rf ${APPID} 2>/dev/null
