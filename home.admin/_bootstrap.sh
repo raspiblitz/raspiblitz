@@ -429,6 +429,14 @@ done
 # PRE-SETUP INIT(RASPBERRY PI)
 #####################################
 
+if [ "${baseimage}" = "raspios_arm64" ] && [ -f /etc/systemd/system/resize2fs_once.service ] &&
+  [ -f /etc/init.d/resize2fs_once ]; then
+  echo "FAIL: Root filesystem expansion is pending. See journalctl -u resize2fs_once.service." >> "${logFile}"
+  /home/admin/_cache.sh set state "error"
+  /home/admin/_cache.sh set message "Root filesystem expansion failed"
+  exit 1
+fi
+
 if [ "${scenario}" != "ready" ] && [ "${baseimage}" = "raspios_arm64" ]; then
 
   echo "## PRE-SETUP INIT(RASPBERRY PI)" >> $logFile
@@ -444,9 +452,15 @@ if [ "${scenario}" != "ready" ] && [ "${baseimage}" = "raspios_arm64" ]; then
   if [ "${needsExpansion}" = "1" ] && [ "${fsexpanded}" = "0" ]; then
     echo "FSEXPAND needed ... starting process" >> $logFile
     /home/admin/config.scripts/blitz.bootdrive.sh status >> $logFile
-    /home/admin/config.scripts/blitz.bootdrive.sh fsexpand >> $logFile
-    systemInitReboot=1
-    /home/admin/_cache.sh set message "FSEXPAND"
+    if /home/admin/config.scripts/blitz.bootdrive.sh fsexpand >> "${logFile}" 2>&1; then
+      systemInitReboot=1
+      /home/admin/_cache.sh set message "FSEXPAND"
+    else
+      echo "FAIL: Could not schedule root filesystem expansion" >> "${logFile}"
+      /home/admin/_cache.sh set state "error"
+      /home/admin/_cache.sh set message "Could not schedule root filesystem expansion"
+      exit 1
+    fi
   elif [ "${tooSmall}" = "1" ]; then
     echo "# FAIL #######" >> $logFile
     echo "SDCARD TOO SMALL 16GB minimum" >> $logFile
@@ -1164,7 +1178,9 @@ if [ "${scenario}" != "ready" ] ; then
   source ${setupFile}
   
   # enable tor service
-  /home/admin/config.scripts/tor.install.sh enable >> ${logFile}
+  if ! /home/admin/config.scripts/tor.install.sh enable >> "${logFile}" 2>&1; then
+    echo "FAIL: Could not enable Tor during provisioning" >> "${logFile}"
+  fi
 
   # kick-off provision process
   /home/admin/_cache.sh set state "provision"
