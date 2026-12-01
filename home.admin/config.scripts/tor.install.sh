@@ -196,6 +196,12 @@ if [ "${action}" = "enable" ]; then
     exit 1
   fi
 
+  if [ "$EUID" -ne 0 ]; then
+    exec sudo -- /bin/bash "$0" "$@"
+  fi
+  exec 8>/run/raspiblitz-tor-enable.lock || exit 1
+  flock 8 || exit 1
+
   echo -e "*** Create directories and set permissions ***"
   # Configuration and runtime data share a parent. Keep the parent and
   # torrc.d root-owned while Tor is being configured.
@@ -204,6 +210,15 @@ if [ "${action}" = "enable" ]; then
     exit 1
   fi
   sudo mkdir -p "${tor_data_dir}" || exit 1
+  previousPermissions=$(stat -c '%u:%g %a' -- "${tor_data_dir}") || exit 1
+  restore_tor_directory() {
+    if [ "$?" -ne 0 ] && [ ! -L "${tor_data_dir}" ]; then
+      chown -h "${previousPermissions% *}" "${tor_data_dir}"
+      chmod "${previousPermissions##* }" "${tor_data_dir}"
+    fi
+  }
+  trap restore_tor_directory EXIT
+  trap 'exit 1' HUP INT TERM
   sudo chown -h root:root "${tor_conf_dir}" || exit 1
   sudo chmod 755 "${tor_conf_dir}" || exit 1
   for directory in "${tor_conf_dir}/torrc.d" "${tor_data_dir}/sys" \
@@ -234,12 +249,11 @@ if [ "${action}" = "enable" ]; then
       echo "# FAIL: Tor log is not a regular file: ${log}" >&2
       exit 1
     fi
-    if sudo test -f "${log}"; then
-      sudo chown -h debian-tor:debian-tor "${log}" || exit 1
-      sudo chmod 0640 "${log}" || exit 1
-    else
-      sudo install -o debian-tor -g debian-tor -m 0640 /dev/null "${log}" || exit 1
+    if ! sudo test -f "${log}"; then
+      sudo touch -- "${log}" || exit 1
     fi
+    sudo chown -h debian-tor:debian-tor "${log}" || exit 1
+    sudo chmod 0640 "${log}" || exit 1
   done
 
   # create tor config if not existent

@@ -51,10 +51,20 @@ if [ ${rootPartitionBytes} -lt 58465668608 ]; then
     echo "################################################"
 
     # pause provisioning after the reboot
-    touch "${raspi_bootdir}/stop" || exit 1
+    stopFile="${raspi_bootdir}/stop"
+    stopCreated=0
+    if [ ! -e "${stopFile}" ]; then
+        touch "${stopFile}" || exit 1
+        stopCreated=1
+    fi
 
     # trigger fsexpand
-    /home/admin/config.scripts/blitz.bootdrive.sh fsexpand || exit 1
+    if ! /home/admin/config.scripts/blitz.bootdrive.sh fsexpand; then
+        if [ "${stopCreated}" -eq 1 ] && [ ! -f /etc/init.d/resize2fs_once ]; then
+            rm -- "${stopFile}"
+        fi
+        exit 1
+    fi
 
     # make sure this expand is not marked (because its not done after release)
     sed -i "s/^fsexpanded=.*/fsexpanded=0/g" /home/admin/raspiblitz.info || exit 1

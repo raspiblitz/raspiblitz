@@ -20,6 +20,7 @@ prepare_tor() {
   sed -e "s|/mnt/hdd|$FIXTURE/mnt|g" -e "s|/etc/tor|$FIXTURE/etc/tor|g" \
       -e "s|/etc/systemd|$FIXTURE/etc/systemd|g" -e "s|/lib/systemd|$FIXTURE/lib/systemd|g" \
       -e "s|/etc/logrotate.d/raspiblitz-tor|$FIXTURE/logrotate|g" \
+      -e "s|/run/raspiblitz-tor-enable.lock|$FIXTURE/tor-enable.lock|g" \
       "$scripts/tor.install.sh" >"$FIXTURE/tor.install.sh"
   cat >"$FIXTURE/bin/sudo" <<'SH'
 #!/bin/bash
@@ -46,7 +47,7 @@ SH
   chmod +x "$FIXTURE/bin/"*
 }
 
-@test "Tor can start with missing logs and preserves their contents on retry" {
+@test "Tor starts with missing logs and concurrent retries preserve their contents" {
   prepare_tor
   run bash "$FIXTURE/tor.install.sh" enable
   [ "$status" -eq 0 ]
@@ -58,19 +59,25 @@ SH
 
   printf 'existing log\n' >"$FIXTURE/data/tor/notice.log"
   chown root:root "$FIXTURE/data/tor/notice.log"
+  bash "$FIXTURE/tor.install.sh" enable >"$FIXTURE/first-retry" 2>&1 &
+  first_retry=$!
   run bash "$FIXTURE/tor.install.sh" enable
   [ "$status" -eq 0 ]
+  wait "$first_retry"
   [ "$(cat "$FIXTURE/data/tor/notice.log")" = 'existing log' ]
 }
 
 @test "Tor enable stops before starting the service if a log is not a regular file" {
   prepare_tor
   mkdir "$FIXTURE/data/tor"
+  chown debian-tor:debian-tor "$FIXTURE/data/tor"
+  chmod 700 "$FIXTURE/data/tor"
   ln -s "$FIXTURE/other-file" "$FIXTURE/data/tor/notice.log"
   run bash "$FIXTURE/tor.install.sh" enable
   [ "$status" -ne 0 ]
   [ ! -e "$FIXTURE/other-file" ]
   [ ! -e "$FIXTURE/systemctl" ]
+  [ "$(stat -c '%U:%G:%a' "$FIXTURE/data/tor")" = debian-tor:debian-tor:700 ]
 }
 
 @test "the resize job uses the device mounted at boot and retries a failed resize" {
