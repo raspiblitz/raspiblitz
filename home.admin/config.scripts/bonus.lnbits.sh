@@ -145,9 +145,14 @@ function holdLnbitsService() {
       sudo chmod 644 "$updateDropIn.new" &&
       sudo mv -T -- "$updateDropIn.new" "$updateDropIn" || return 1
   fi
-  sudo rm -f -- "$trialStart" && sudo systemctl daemon-reload && sudo systemctl stop lnbits &&
-    sudo systemctl reset-failed lnbits &&
-    [ "$(systemctl show lnbits --property=ActiveState --value)" = inactive ]
+  sudo rm -f -- "$trialStart" && sudo systemctl daemon-reload && sudo systemctl stop lnbits || return 1
+  local state
+  state=$(systemctl show lnbits --property=ActiveState --value) || return 1
+  if [ "$state" = failed ]; then
+    sudo systemctl reset-failed lnbits || return 1
+    state=$(systemctl show lnbits --property=ActiveState --value) || return 1
+  fi
+  [ "$state" = inactive ]
 }
 
 function releaseLnbitsService() {
