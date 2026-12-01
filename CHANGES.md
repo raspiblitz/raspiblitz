@@ -1,3 +1,7 @@
+## What's new in Version 1.13.0 of RaspiBlitz?
+
+- Retire the experimental Bitcoin Knots integration. Before upgrading a Knots node, switch to Bitcoin Core in SETTINGS on the previous RaspiBlitz installation.
+
 ## What's new in Version 1.12.2 of RaspiBlitz?
 
 - Update: BTCPayServer v2.3.9 [details](https://github.com/btcpayserver/btcpayserver/releases/tag/v2.3.9)

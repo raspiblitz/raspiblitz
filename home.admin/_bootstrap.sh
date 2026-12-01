@@ -1190,6 +1190,13 @@ if [ "${scenario}" != "ready" ] ; then
   /home/admin/_cache.sh set chain "${chain}"
   /home/admin/_cache.sh set lightning "${lightning}"
 
+  if [ "${knots:-off}" = "on" ] && ! bitcoin-cli --version | grep -qi 'knots'; then
+    /home/admin/config.scripts/blitz.error.sh _bootstrap.sh "bitcoin-knots-retired" \
+      "Bitcoin Knots support has ended. Switch to Bitcoin Core on your previous RaspiBlitz installation before upgrading." \
+      "" "${logFile}"
+    exit 1
+  fi
+
   # Bitcoin Mainnet
   if [ "${mainnet}" = "on" ] || [ "${chain}" = "main" ]; then
     echo "Provisioning ${network} Mainnet - run config script" >> ${logFile}
