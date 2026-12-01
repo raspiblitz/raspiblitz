@@ -161,7 +161,8 @@ if [ "$1" = "install" ] || [ "$1" = "update" ]; then
   asset="albyhub-Server-Linux-${arch}.tar.bz2"
   release="https://github.com/getAlby/hub/releases/download/v${VERSION}"
   signer=5D92185938E6DBF893DCCC5BA5EABD8835092B08
-  stage=$(mktemp -d) || exit 1
+  # The archive and extracted binaries can exceed the available space in a RAM-backed /tmp.
+  stage=$(mktemp -d /home/admin/.albyhub-release.XXXXXXXX) || exit 1
   trap 'rm -rf -- "$stage"' EXIT
   cd "$stage" || exit 1
   mkdir -m 700 gnupg || exit 1
