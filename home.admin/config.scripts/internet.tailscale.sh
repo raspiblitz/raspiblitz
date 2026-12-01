@@ -1,5 +1,12 @@
 #!/bin/sh
 
+minimumVersion="1.104.7"
+
+hasSupportedVersion() {
+  installedVersion=$(dpkg-query -W -f='${Version}' tailscale 2>/dev/null) || return 1
+  dpkg --compare-versions "$installedVersion" ge "$minimumVersion"
+}
+
 if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "-help" ]; then
   echo "# config script to install Tailscale"
   echo "# internet.tailscale.sh state"
@@ -13,7 +20,16 @@ if [ "$1" = "on" ]; then
 
   # check if tailscale is already installed
   if [ "$(systemctl is-active tailscaled)" = "active" ]; then
-    echo "# Tailscale is already running"
+    if ! hasSupportedVersion; then
+      echo "# Updating Tailscale from its configured APT repository"
+      sudo apt-get update &&
+        sudo apt-get install -y --only-upgrade tailscale tailscale-archive-keyring || exit 1
+      if ! hasSupportedVersion || ! systemctl is-active --quiet tailscaled; then
+        echo "error='Tailscale $minimumVersion or newer must be installed and running'"
+        exit 1
+      fi
+    fi
+    echo "# Tailscale $installedVersion is running"
     exit 0
   fi
 
@@ -48,8 +64,11 @@ if [ "$1" = "on" ]; then
   fi
 
   # install tailscale
-  sudo apt-get update
-  sudo apt-get install -y tailscale tailscale-archive-keyring
+  sudo apt-get update && sudo apt-get install -y tailscale tailscale-archive-keyring || exit 1
+  if ! hasSupportedVersion; then
+    echo "error='Tailscale $minimumVersion or newer is required'"
+    exit 1
+  fi
 
   # move tailscale state to HDD
   sudo systemctl stop tailscaled
