@@ -429,7 +429,8 @@ stream {
                 server 127.0.0.1:50001;
         }
         server {
-                listen 50002 ssl;
+                listen 0.0.0.0:50002 ssl;
+                listen [::]:50002 ssl;
                 proxy_pass electrs;
                 ssl_certificate /mnt/hdd/app-data/nginx/tls.cert;
                 ssl_certificate_key /mnt/hdd/app-data/nginx/tls.key;
@@ -447,7 +448,8 @@ stream {
                 server 127.0.0.1:50001;
         }
         server {
-                listen 50002 ssl;
+                listen 0.0.0.0:50002 ssl;
+                listen [::]:50002 ssl;
                 proxy_pass electrs;
                 ssl_certificate /mnt/hdd/app-data/nginx/tls.cert;
                 ssl_certificate_key /mnt/hdd/app-data/nginx/tls.key;
@@ -465,7 +467,7 @@ stream {
     fi
 
     echo
-    echo "# Open ports 50001 and 5002 on UFW "
+    echo "# Open ports 50001 and 50002 on UFW (IPv4 and IPv6 when enabled)"
     echo
     sudo ufw allow 50001 comment 'electrs TCP'
     sudo ufw allow 50002 comment 'electrs SSL'
