@@ -122,7 +122,7 @@ You have now two options:
 
     result=$?
     echo "${result}"
-    if [ "$?result" != "1" ]; then
+    if [ "${result}" != "1" ]; then
       # user cancel - signal by exit code
       exit 1
     fi
