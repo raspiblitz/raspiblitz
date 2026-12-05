@@ -11,10 +11,51 @@ if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "-help" ]; then
   exit 1
 fi
 
-# The matching key is also published in the Taproot Assets repository.
-LITKEYURL="https://raw.githubusercontent.com/lightninglabs/taproot-assets/7c5768dbbd2b625502c8e2c0a377182776b61ba8/scripts/keys/jtobin.asc"
-LITPRIMARY="CA3287ADA03802AD031C8543B77DC7C964AAD99A"
-LITSIGNER="7363F82F43B1324E1B0761310E4647D58F8A69E4"
+# Select the signer named on the detached manifest for this release.
+PGPsigner="jtobin"
+LITKEYURL=""
+LITSIGNER=""
+case "$PGPsigner" in
+  ellemouton)
+    LITPRIMARY="26984CB69EB8C4A26196F7A4D7D916376026F177" ;;
+  guggero)
+    LITPRIMARY="F4FC70F07310028424EFC20A8E4256593F177720" ;;
+  roasbeef)
+    LITPRIMARY="E4D85299674B2D31FAA1892E372CBD7633C61696" ;;
+  ViktorTigerstrom)
+    LITPRIMARY="187F6ADD93AE3B0CF335AA6AB984570980684DCC" ;;
+  jtobin)
+    # Lightning Labs publishes this certificate in the Taproot Assets repository.
+    LITKEYURL="https://raw.githubusercontent.com/lightninglabs/taproot-assets/7c5768dbbd2b625502c8e2c0a377182776b61ba8/scripts/keys/jtobin.asc"
+    LITPRIMARY="CA3287ADA03802AD031C8543B77DC7C964AAD99A"
+    LITSIGNER="7363F82F43B1324E1B0761310E4647D58F8A69E4" ;;
+  *)
+    echo "# Unknown Lightning Terminal release signer: $PGPsigner" >&2
+    exit 1 ;;
+esac
+
+verifyLitManifest() {
+  local base="$1" manifest="$2" release="$3"
+  local signature="manifest-${PGPsigner}-${release}.sig"
+  mkdir -m 0700 gnupg || return 1
+  if [ -n "$LITKEYURL" ]; then
+    curl -fsSL "$LITKEYURL" -o signer.asc || return 1
+    gpg --batch --homedir "$PWD/gnupg" --import signer.asc || return 1
+  else
+    gpg --batch --homedir "$PWD/gnupg" --keyserver hkps://keyserver.ubuntu.com \
+      --recv-keys "$LITPRIMARY" || return 1
+  fi
+  curl -fsSL "$base/$manifest" -o "$manifest" || return 1
+  curl -fsSL "$base/$signature" -o "$signature" || return 1
+  gpg --batch --homedir "$PWD/gnupg" --status-fd 1 \
+    --verify "$signature" "$manifest" >verify.status || return 1
+  awk -v signer="$LITSIGNER" -v primary="$LITPRIMARY" '
+    $1 == "[GNUPG:]" && $2 ~ /^(EXPSIG|EXPKEYSIG|REVKEYSIG)$/ { rejected=1 }
+    $1 == "[GNUPG:]" && $2 == "VALIDSIG" &&
+      ($3 == primary || $12 == primary) && (signer == "" || $3 == signer) { valid=1 }
+    END { exit !(valid && !rejected) }
+  ' verify.status || { echo "# Invalid Lightning Terminal manifest signature for $PGPsigner" >&2; return 1; }
+}
 
 installLitRelease() (
   set -euo pipefail
@@ -34,19 +75,8 @@ installLitRelease() (
   release="v${LITVERSION}"
   base="https://github.com/lightninglabs/lightning-terminal/releases/download/${release}"
   manifest="manifest-${release}.txt"
-  signature="manifest-jtobin-${release}.sig"
   archive="lightning-terminal-linux-${arch}-${release}.tar.gz"
-  keyfile="jtobin.asc"
-  mkdir -m 0700 gnupg || exit 1
-  curl -fsSL "$LITKEYURL" -o "$keyfile" || exit 1
-  gpg --batch --homedir "$PWD/gnupg" --import "$keyfile" || exit 1
-  curl -fsSL "$base/$manifest" -o "$manifest" || exit 1
-  curl -fsSL "$base/$signature" -o "$signature" || exit 1
-  gpg --batch --homedir "$PWD/gnupg" --status-fd 1 --verify "$signature" "$manifest" >verify.status || exit 1
-  awk -v signer="$LITSIGNER" -v primary="$LITPRIMARY" '
-    $1 == "[GNUPG:]" && $2 == "VALIDSIG" && $3 == signer && $NF == primary { valid=1 }
-    END { exit !valid }
-  ' verify.status || { echo "# Unexpected Lightning Terminal manifest signer" >&2; exit 1; }
+  verifyLitManifest "$base" "$manifest" "$release" || exit 1
   checksum=$(awk -v artifact="$archive" '
     { sub(/^\*/, "", $2) }
     $2 == artifact { digest=$1; matches++ }
