@@ -65,7 +65,7 @@ fi
 
 # MENU INFO
 if [ "${mode}" = "menu" ]; then
-  if [ ${installed} -q 0 ]; then
+  if [ ${installed} -eq 0 ]; then
     whiptail --title " ERROR " --msgbox "Faraday is not installed" 7 30
     exit 1
   fi
