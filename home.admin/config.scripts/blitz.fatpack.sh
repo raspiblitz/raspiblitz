@@ -36,10 +36,6 @@ echo "# rootDrive(${rootDrive}) is_pikvm(${is_pikvm})"
 /home/admin/config.scripts/blitz.display.sh set-display lcd
 
 # check if sd card needs expansion before fatpack
-if [ -f /etc/systemd/system/resize2fs_once.service ] && [ -f /etc/init.d/resize2fs_once ]; then
-    echo "Root filesystem expansion is pending. See journalctl -u resize2fs_once.service." >&2
-    exit 1
-fi
 source <(sudo /home/admin/config.scripts/blitz.bootdrive.sh status)
 if [ ${rootPartitionBytes} -lt 58465668608 ]; then
 
@@ -50,24 +46,15 @@ if [ ${rootPartitionBytes} -lt 58465668608 ]; then
     echo "# after reboot run this script again"
     echo "################################################"
 
-    # pause provisioning after the reboot
-    stopFile="${raspi_bootdir}/stop"
-    stopCreated=0
-    if [ ! -e "${stopFile}" ]; then
-        touch "${stopFile}" || exit 1
-        stopCreated=1
-    fi
+    # write a stop file to prevent full bootstrap
+    # after fsexpand reboot
+    touch ${raspi_bootdir}/stop
 
     # trigger fsexpand
-    if ! /home/admin/config.scripts/blitz.bootdrive.sh fsexpand; then
-        if [ "${stopCreated}" -eq 1 ] && [ ! -f /etc/init.d/resize2fs_once ]; then
-            rm -- "${stopFile}"
-        fi
-        exit 1
-    fi
+    /home/admin/config.scripts/blitz.bootdrive.sh fsexpand
 
     # make sure this expand is not marked (because its not done after release)
-    sed -i "s/^fsexpanded=.*/fsexpanded=0/g" /home/admin/raspiblitz.info || exit 1
+    sed -i "s/^fsexpanded=.*/fsexpanded=0/g" /home/admin/raspiblitz.info
 
     echo "################################################"
     echo "# SD CARD GOT EXPANSION BEFORE FATPACK"
