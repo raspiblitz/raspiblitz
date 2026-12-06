@@ -71,14 +71,16 @@ if [ "$1" == "prestart" ]; then
   echo "# make sure entry(${bitcoinlog_entry}) has the correct value(${bitcoinlog_path})"
   sed -i "s|^${bitcoinlog_entry}=.*|${bitcoinlog_entry}=${bitcoinlog_path}|g" /mnt/hdd/app-data/bitcoin/bitcoin.conf
 
-  # Core 30+ skips legacy BDB wallets during startup. Keep the configured
-  # wallet directory so the backup and the daemon use the same location.
-  if ! /usr/bin/python3 /home/admin/config.scripts/joinmarket.wallet.py modern; then
-    echo "# make sure entry(walletdir) is set"
-    sed -i '/^main\.walletdir=/d; /^walletdir=/d; /^main\.wallet=/d; /^wallet=/d' /mnt/hdd/app-data/bitcoin/bitcoin.conf
-    echo "main.walletdir=/mnt/hdd/app-data/bitcoin/wallets" >> /mnt/hdd/app-data/bitcoin/bitcoin.conf
-    echo "main.wallet=wallet.dat" >> /mnt/hdd/app-data/bitcoin/bitcoin.conf
-  fi
+  # make sure wallet directory entry exists and points to app-data
+  echo "# make sure entry(walletdir) is set"
+  # remove existing wallet entries first
+  sed -i '/^main.walletdir=/d' /mnt/hdd/app-data/bitcoin/bitcoin.conf
+  sed -i '/^main.wallet=/d' /mnt/hdd/app-data/bitcoin/bitcoin.conf
+  sed -i '/^walletdir=/d' /mnt/hdd/app-data/bitcoin/bitcoin.conf
+  sed -i '/^wallet=/d' /mnt/hdd/app-data/bitcoin/bitcoin.conf
+  # add wallet entries with correct values
+  echo "main.walletdir=/mnt/hdd/app-data/bitcoin/wallets" >> /mnt/hdd/app-data/bitcoin/bitcoin.conf
+  echo "main.wallet=wallet.dat" >> /mnt/hdd/app-data/bitcoin/bitcoin.conf
 
   # remove any data directory entries - is already forced by parameter in bitcoind.service
   echo "# remove any data directory entries"
