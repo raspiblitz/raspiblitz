@@ -1,28 +1,97 @@
 #!/bin/bash
 
 # https://github.com/lightninglabs/lightning-terminal/releases
-LITVERSION="0.14.1-alpha"
+LITVERSION="0.17.12"
 
 # command info
 if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "-help" ]; then
   echo "config script to switch the Lightning Terminal Service on or off"
   echo "installs the version $LITVERSION"
-  echo "bonus.lit.sh [on|off|menu]"
+  echo "bonus.lit.sh [on|off|menu|update]"
   exit 1
 fi
 
-# check who signed the release in https://github.com/lightninglabs/lightning-terminal/releases
-PGPsigner="guggero"
+# Select the signer named on the detached manifest for this release.
+PGPsigner="jtobin"
+LITKEYURL=""
+LITSIGNER=""
+case "$PGPsigner" in
+  ellemouton) LITPRIMARY="26984CB69EB8C4A26196F7A4D7D916376026F177" ;;
+  guggero) LITPRIMARY="F4FC70F07310028424EFC20A8E4256593F177720" ;;
+  roasbeef) LITPRIMARY="E4D85299674B2D31FAA1892E372CBD7633C61696" ;;
+  ViktorTigerstrom) LITPRIMARY="187F6ADD93AE3B0CF335AA6AB984570980684DCC" ;;
+  jtobin)
+    # Lightning Labs publishes this certificate in the Taproot Assets repository.
+    LITKEYURL="https://raw.githubusercontent.com/lightninglabs/taproot-assets/7c5768dbbd2b625502c8e2c0a377182776b61ba8/scripts/keys/jtobin.asc"
+    LITPRIMARY="CA3287ADA03802AD031C8543B77DC7C964AAD99A"
+    LITSIGNER="7363F82F43B1324E1B0761310E4647D58F8A69E4" ;;
+  *)
+    echo "# Unknown Lightning Terminal release signer: $PGPsigner" >&2
+    exit 1 ;;
+esac
 
-if [ $PGPsigner = ellemouton ]; then
-  pgpPubKey="D7D916376026F177"
-elif [ $PGPsigner = guggero ]; then
-  pgpPubKey="03DB6322267C373B"
-elif [ $PGPsigner = roasbeef ]; then
-  pgpPubKey="3BBD59E99B280306"
-elif [ $PGPsigner = ViktorTigerstrom ]; then
-  pgpPubKey="187F6ADD93AE3B0CF335AA6AB984570980684DCC"
-fi
+verifyLitManifest() {
+  local base="$1" manifest="$2" release="$3"
+  local signature="manifest-${PGPsigner}-${release}.sig"
+  mkdir -m 0700 gnupg || return 1
+  if [ -n "$LITKEYURL" ]; then
+    curl -fsSL "$LITKEYURL" -o signer.asc || return 1
+    gpg --batch --homedir "$PWD/gnupg" --import signer.asc || return 1
+  else
+    gpg --batch --homedir "$PWD/gnupg" --keyserver hkps://keyserver.ubuntu.com \
+      --recv-keys "$LITPRIMARY" || return 1
+  fi
+  curl -fsSL "$base/$manifest" -o "$manifest" || return 1
+  curl -fsSL "$base/$signature" -o "$signature" || return 1
+  gpg --batch --homedir "$PWD/gnupg" --status-fd 1 \
+    --verify "$signature" "$manifest" >verify.status || return 1
+  awk -v signer="$LITSIGNER" -v primary="$LITPRIMARY" '
+    $1 == "[GNUPG:]" && $2 ~ /^(EXPSIG|EXPKEYSIG|REVKEYSIG)$/ { rejected=1 }
+    $1 == "[GNUPG:]" && $2 == "VALIDSIG" &&
+      ($3 == primary || $12 == primary) && (signer == "" || $3 == signer) { valid=1 }
+    END { exit !(valid && !rejected) }
+  ' verify.status || { echo "# Invalid Lightning Terminal manifest signature for $PGPsigner" >&2; return 1; }
+}
+
+installLitRelease() (
+  set -euo pipefail
+
+  case "$(uname -m)" in
+    aarch64) arch=arm64 ;;
+    armv6l) arch=armv6 ;;
+    armv7l) arch=armv7 ;;
+    x86_64) arch=amd64 ;;
+    i?86) arch=386 ;;
+    *) echo "# Unsupported Lightning Terminal architecture $(uname -m)" >&2; exit 1 ;;
+  esac
+  mkdir -p /home/admin/download || exit 1
+  stage=$(mktemp -d /home/admin/download/lit-release.XXXXXX) || exit 1
+  trap 'rm -rf -- "$stage"' EXIT
+  cd "$stage" || exit 1
+  release="v${LITVERSION}"
+  base="https://github.com/lightninglabs/lightning-terminal/releases/download/${release}"
+  manifest="manifest-${release}.txt"
+  archive="lightning-terminal-linux-${arch}-${release}.tar.gz"
+  verifyLitManifest "$base" "$manifest" "$release" || exit 1
+  checksum=$(awk -v artifact="$archive" '
+    { sub(/^\*/, "", $2) }
+    $2 == artifact { digest=$1; matches++ }
+    END { if (matches != 1 || length(digest) != 64 || digest !~ /^[[:xdigit:]]+$/) exit 1; print digest }
+  ' "$manifest") || exit 1
+  curl -fsSL "$base/$archive" -o "$archive" || exit 1
+  printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check || exit 1
+  tar -xzf "$archive" || exit 1
+  cd "${archive%.tar.gz}" || exit 1
+  # Confirm the exact binaries exist before stopping an existing installation.
+  local -a binaries=(frcli litcli loop pool litd)
+  for binary in "${binaries[@]}"; do
+    test -x "$binary" || exit 1
+  done
+  if [ "$1" = update ]; then
+    sudo systemctl stop litd || exit 1
+  fi
+  sudo install -m 0755 -o root -g root -t /usr/local/bin "${binaries[@]}"
+)
 
 source /mnt/hdd/app-data/raspiblitz.conf
 
@@ -61,6 +130,23 @@ use the commands: 'lncli', 'lit-loop', 'lit-pool' and 'lit-frcli'.
 " 19 63
   fi
   echo "please wait ..."
+  exit 0
+fi
+
+# Download the verified release before stopping the service. Existing
+# configuration, service settings and application data stay in place.
+if [ "$1" = "update" ]; then
+  if ! sudo test -f /etc/systemd/system/litd.service; then
+    echo "# Lightning Terminal is not installed."
+    exit 1
+  fi
+  wasActive=0
+  if systemctl is-active --quiet litd; then wasActive=1; fi
+  installFailed=0
+  installLitRelease update || installFailed=1
+  if [ "$wasActive" = 1 ]; then sudo systemctl start litd || exit 1; fi
+  [ "$installFailed" = 0 ] || exit 1
+  echo "# OK - Lightning Terminal v${LITVERSION} installed"
   exit 0
 fi
 
@@ -150,76 +236,7 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
     sudo ln -s /mnt/hdd/app-data/.pool/ /home/lit/.pool
     sudo chown lit:lit -R /mnt/hdd/app-data/.pool
 
-    echo "Detect CPU architecture ..."
-    isARM=$(uname -m | grep -c 'arm')
-    isAARCH64=$(uname -m | grep -c 'aarch64')
-    isX86_64=$(uname -m | grep -c 'x86_64')
-    if [ ${isARM} -eq 0 ] && [ ${isAARCH64} -eq 0 ] && [ ${isX86_64} -eq 0 ]; then
-      echo "# FAIL #"
-      echo "Can only build on ARM, aarch64, x86_64 or i386 not on:"
-      uname -m
-      exit 1
-    else
-      echo "OK running on $(uname -m) architecture."
-    fi
-
-    downloadDir="/home/admin/download/lit" # edit your download directory
-    rm -rf "${downloadDir}"
-    mkdir -p "${downloadDir}"
-    cd "${downloadDir}" || exit 1
-
-    # get pgp key
-    gpg --keyserver hkps://keyserver.ubuntu.com --recv-keys ${pgpPubKey} || exit 1
-
-    # extract the SHA256 hash from the manifest file for the corresponding platform
-    wget -N https://github.com/lightninglabs/lightning-terminal/releases/download/v${LITVERSION}/manifest-v${LITVERSION}.txt
-    if [ ${isARM} -eq 1 ]; then
-      OSversion="armv7"
-    elif [ ${isAARCH64} -eq 1 ]; then
-      OSversion="arm64"
-    elif [ ${isX86_64} -eq 1 ]; then
-      OSversion="amd64"
-    fi
-    SHA256=$(grep -i "linux-$OSversion-v$LITVERSION.tar.gz" manifest-v$LITVERSION.txt | cut -d " " -f1)
-
-    echo
-    echo "# LiT v${LITVERSION} for ${OSversion}"
-    echo "# SHA256 hash: $SHA256"
-    echo
-    echo "# get LiT binary"
-    binaryName="lightning-terminal-linux-${OSversion}-v${LITVERSION}.tar.gz"
-    wget -N https://github.com/lightninglabs/lightning-terminal/releases/download/v${LITVERSION}/${binaryName}
-
-    echo "# check binary was not manipulated (checksum test)"
-    wget -N https://github.com/lightninglabs/lightning-terminal/releases/download/v${LITVERSION}/manifest-$PGPsigner-v${LITVERSION}.sig
-    binaryChecksum=$(sha256sum ${binaryName} | cut -d " " -f1)
-    if [ "${binaryChecksum}" != "${SHA256}" ]; then
-      echo "# FAIL # Downloaded LiT BINARY not matching SHA256 checksum: ${SHA256}"
-      exit 1
-    fi
-    verifyResult=$(
-      LANG=en_US.utf8
-      gpg --verify manifest-$PGPsigner-v${LITVERSION}.sig manifest-v${LITVERSION}.txt 2>&1
-    )
-    goodSignature=$(echo ${verifyResult} | grep 'Good signature' -c)
-    echo "goodSignature(${goodSignature})"
-    if  [ ${goodSignature} -lt 1 ]; then
-      echo
-      echo "# BUILD FAILED --> Failed to verify the LiT binary"
-      exit 1
-    fi
-
-    ###########
-    # install #
-    ###########
-    tar -xzf ${binaryName}
-    cd lightning-terminal-linux-${OSversion}-v${LITVERSION} || exit 1
-    # do not overwrite lncli
-    sudo install -m 0755 -o root -g root -t /usr/local/bin frcli
-    sudo install -m 0755 -o root -g root -t /usr/local/bin litcli
-    sudo install -m 0755 -o root -g root -t /usr/local/bin litd
-    sudo install -m 0755 -o root -g root -t /usr/local/bin loop
-    sudo install -m 0755 -o root -g root -t /usr/local/bin pool
+    installLitRelease install || exit 1
 
     ###########
     # config  #
