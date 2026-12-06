@@ -16,14 +16,10 @@ PGPsigner="jtobin"
 LITKEYURL=""
 LITSIGNER=""
 case "$PGPsigner" in
-  ellemouton)
-    LITPRIMARY="26984CB69EB8C4A26196F7A4D7D916376026F177" ;;
-  guggero)
-    LITPRIMARY="F4FC70F07310028424EFC20A8E4256593F177720" ;;
-  roasbeef)
-    LITPRIMARY="E4D85299674B2D31FAA1892E372CBD7633C61696" ;;
-  ViktorTigerstrom)
-    LITPRIMARY="187F6ADD93AE3B0CF335AA6AB984570980684DCC" ;;
+  ellemouton) LITPRIMARY="26984CB69EB8C4A26196F7A4D7D916376026F177" ;;
+  guggero) LITPRIMARY="F4FC70F07310028424EFC20A8E4256593F177720" ;;
+  roasbeef) LITPRIMARY="E4D85299674B2D31FAA1892E372CBD7633C61696" ;;
+  ViktorTigerstrom) LITPRIMARY="187F6ADD93AE3B0CF335AA6AB984570980684DCC" ;;
   jtobin)
     # Lightning Labs publishes this certificate in the Taproot Assets repository.
     LITKEYURL="https://raw.githubusercontent.com/lightninglabs/taproot-assets/7c5768dbbd2b625502c8e2c0a377182776b61ba8/scripts/keys/jtobin.asc"
@@ -87,13 +83,14 @@ installLitRelease() (
   tar -xzf "$archive" || exit 1
   cd "${archive%.tar.gz}" || exit 1
   # Confirm the exact binaries exist before stopping an existing installation.
-  for binary in frcli litcli loop pool litd; do
+  local -a binaries=(frcli litcli loop pool litd)
+  for binary in "${binaries[@]}"; do
     test -x "$binary" || exit 1
   done
   if [ "$1" = update ]; then
     sudo systemctl stop litd || exit 1
   fi
-  sudo install -m 0755 -o root -g root -t /usr/local/bin frcli litcli loop pool litd
+  sudo install -m 0755 -o root -g root -t /usr/local/bin "${binaries[@]}"
 )
 
 source /mnt/hdd/app-data/raspiblitz.conf
@@ -145,11 +142,10 @@ if [ "$1" = "update" ]; then
   fi
   wasActive=0
   if systemctl is-active --quiet litd; then wasActive=1; fi
-  if ! installLitRelease update; then
-    if [ "$wasActive" = 1 ]; then sudo systemctl start litd; fi
-    exit 1
-  fi
+  installFailed=0
+  installLitRelease update || installFailed=1
   if [ "$wasActive" = 1 ]; then sudo systemctl start litd || exit 1; fi
+  [ "$installFailed" = 0 ] || exit 1
   echo "# OK - Lightning Terminal v${LITVERSION} installed"
   exit 0
 fi
