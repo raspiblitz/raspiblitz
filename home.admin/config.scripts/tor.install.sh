@@ -196,26 +196,82 @@ if [ "${action}" = "enable" ]; then
     exit 1
   fi
 
-  # create tor dirs and set permissions
+  if [ "$EUID" -ne 0 ]; then
+    exec sudo -- /bin/bash "$0" "$@"
+  fi
+  exec 8>/run/raspiblitz-tor-enable.lock || exit 1
+  flock 8 || exit 1
+
   echo -e "*** Create directories and set permissions ***"
-  sudo mkdir -pv "${tor_conf_dir}"/torrc.d "${tor_data_dir}"/sys/keys "${tor_data_dir}"/services "${tor_data_dir}"/onion_auth
-  sudo chmod -v 700 "${tor_data_dir}"
-  sudo chmod -v 755 "${tor_conf_dir}" "${tor_conf_dir}"/torrc.d
-  sudo chmod -v 644 "${torrc}" "${tor_conf_dir}"/torrc.d/*
-  # make sure its the correct owner
-  sudo chown -Rv debian-tor:debian-tor "${tor_data_dir}"
-  sudo chown -Rv root:root "${tor_conf_dir}"
+  # Configuration and runtime data share a parent. Keep the parent and
+  # torrc.d root-owned while Tor is being configured.
+  if sudo test -L "${tor_data_dir}"; then
+    echo "# FAIL: Tor directory is a symbolic link: ${tor_data_dir}" >&2
+    exit 1
+  fi
+  sudo mkdir -p "${tor_data_dir}" || exit 1
+  previousPermissions=$(stat -c '%u:%g %a' -- "${tor_data_dir}") || exit 1
+  restore_tor_directory() {
+    if [ "$?" -ne 0 ] && [ ! -L "${tor_data_dir}" ]; then
+      chown -h "${previousPermissions% *}" "${tor_data_dir}"
+      chmod "${previousPermissions##* }" "${tor_data_dir}"
+    fi
+  }
+  trap restore_tor_directory EXIT
+  trap 'exit 1' HUP INT TERM
+  sudo chown -h root:root "${tor_conf_dir}" || exit 1
+  sudo chmod 755 "${tor_conf_dir}" || exit 1
+  for directory in "${tor_conf_dir}/torrc.d" "${tor_data_dir}/sys" \
+    "${tor_data_dir}/services" "${tor_data_dir}/onion_auth"; do
+    if sudo test -L "${directory}"; then
+      echo "# FAIL: Tor directory is a symbolic link: ${directory}" >&2
+      exit 1
+    fi
+  done
+  sudo mkdir -p "${tor_conf_dir}/torrc.d" "${tor_data_dir}/sys" \
+    "${tor_data_dir}/services" "${tor_data_dir}/onion_auth" || exit 1
+  sudo chown -hR root:root "${tor_conf_dir}/torrc.d" || exit 1
+  sudo chown -hR debian-tor:debian-tor "${tor_data_dir}/sys" \
+    "${tor_data_dir}/services" "${tor_data_dir}/onion_auth" || exit 1
+  sudo chmod 755 "${tor_conf_dir}/torrc.d" || exit 1
+  sudo chmod 700 "${tor_data_dir}/sys" "${tor_data_dir}/services" "${tor_data_dir}/onion_auth" || exit 1
+  sudo -u debian-tor mkdir -p -m 700 "${tor_data_dir}/sys/keys" || exit 1
+  if sudo test -L "${torrc}" || ! sudo test -f "${torrc}"; then
+    echo "# FAIL: Tor configuration is not a regular file: ${torrc}" >&2
+    exit 1
+  fi
+  sudo chmod 644 "${torrc}" || exit 1
+  sudo find "${tor_conf_dir}/torrc.d" -maxdepth 1 -type f -exec chmod 644 -- {} + || exit 1
+
+  # Tor can append to these logs as its service account on the first start.
+  for log in "${tor_data_dir}/notice.log" "${tor_data_dir}/info.log"; do
+    if sudo test -L "${log}" || { sudo test -e "${log}" && ! sudo test -f "${log}"; }; then
+      echo "# FAIL: Tor log is not a regular file: ${log}" >&2
+      exit 1
+    fi
+    if ! sudo test -f "${log}"; then
+      sudo touch -- "${log}" || exit 1
+    fi
+    sudo chown -h debian-tor:debian-tor "${log}" || exit 1
+    sudo chmod 0640 "${log}" || exit 1
+  done
 
   # create tor config if not existent
-  if [ $(sudo grep -c "raspiblitz" ${torrc}) -lt 1 ]; then
-    echo "- ${torrc} will get edited"
-    configure_default_torrc
-  else
+  if sudo grep -q "raspiblitz" "${torrc}"; then
     echo "- ${torrc} already edited"
+  elif [ "$?" -eq 1 ]; then
+    echo "- ${torrc} will get edited"
+    configure_default_torrc || exit 1
+  else
+    exit 1
   fi
-  if [ $(sudo grep -c "Bridge" ${torrc_bridges}) -lt 1 ]; then
+  if sudo test -L "${torrc_bridges}" || { sudo test -e "${torrc_bridges}" && ! sudo test -f "${torrc_bridges}"; }; then
+    echo "# FAIL: Tor bridge configuration is not a regular file: ${torrc_bridges}" >&2
+    exit 1
+  fi
+  if ! sudo test -e "${torrc_bridges}"; then
     echo "- ${torrc_bridges} will get edited"
-    configure_bridges_torrc
+    configure_bridges_torrc || exit 1
   else
     echo "- ${torrc_bridges} already edited"
   fi
@@ -276,10 +332,18 @@ profile system_tor flags=(attach_disconnected) {
   fi
 
   # enable tor services
-  sudo systemctl unmask tor@default
-  sudo systemctl daemon-reload
-  sudo systemctl enable --now tor@default
-  sudo systemctl restart tor@default
+  # Match the mounted DATA layout so Tor can create onion-service directories
+  # and logrotate can replace files as debian-tor.
+  sudo chmod 700 "${tor_data_dir}" || exit 1
+  sudo chown -h debian-tor:debian-tor "${tor_data_dir}" || exit 1
+  sudo systemctl unmask tor@default || exit 1
+  sudo systemctl daemon-reload || exit 1
+  # Debian's generator adds the static default instance to tor.service.
+  sudo systemctl enable tor.service || exit 1
+  if systemctl is-failed --quiet tor@default; then
+    sudo systemctl reset-failed tor@default || exit 1
+  fi
+  sudo systemctl restart tor@default || exit 1
 
   echo
   exit

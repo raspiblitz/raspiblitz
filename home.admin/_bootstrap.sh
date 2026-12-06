@@ -1164,7 +1164,9 @@ if [ "${scenario}" != "ready" ] ; then
   source ${setupFile}
   
   # enable tor service
-  /home/admin/config.scripts/tor.install.sh enable >> ${logFile}
+  if ! /home/admin/config.scripts/tor.install.sh enable >> "${logFile}" 2>&1; then
+    echo "FAIL: Could not enable Tor during provisioning" >> "${logFile}"
+  fi
 
   # kick-off provision process
   /home/admin/_cache.sh set state "provision"
