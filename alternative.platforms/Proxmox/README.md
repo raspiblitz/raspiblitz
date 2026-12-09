@@ -174,12 +174,17 @@ apt upgrade -y
 apt install sudo
 ```
 
-Now we need to download the Build SDCard Script from Rootzoll. The version can be customized as you like to a released version v1.12.1 or the latest dev version. 
+Now we need to download the Build SDCard Script from Raspiblitz. The version can be customized as you like to a released version v1.12.1 or the dev version. 
 
 ```
 wget https://raw.githubusercontent.com/raspiblitz/raspiblitz/refs/heads/release-1.12.1/build_sdcard.sh
-wget https://raw.githubusercontent.com/rootzoll/raspiblitz/dev/build_sdcard.sh
 ```
+Or download the latest dev version:
+```
+wget https://raw.githubusercontent.com/raspiblitz/raspiblitz/refs/heads/release-1.12.1/build_sdcard.sh
+```
+
+
 
 And run:
 
