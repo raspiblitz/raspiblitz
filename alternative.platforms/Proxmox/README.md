@@ -45,8 +45,8 @@ Under "Disks" you can now specify the desired size of the VM. I have set the sam
 ![](images/2022-09-21_20-06.png)
 
 Under "CPU" you can specify the desired number of cores. Of course, this depends on your host operating system. My Intel NUC has 4 cores, so I can provide 4 cores to the VM. 
-Be careful using q35 for the machine host, as this will give problems with the build-in audio of your host and raspiblitz not properly starting. 
-Using the more modern, UVMF (UEFI) bios, add EFI disk, EFI storage (local), format RAW, deselect pre-enroll keys will also work properly. SCSI controller: VirtIO: SCSI single.
+Be careful using q35 for the machine host, as this will give problems with the built-in audio of your host and raspiblitz not properly starting. 
+Using the more modern, OVMF (UEFI) bios, add EFI disk, EFI storage (local), format RAW, deselect pre-enroll keys will also work properly. SCSI controller: VirtIO: SCSI single.
 
 ![](images/2022-09-21_20-06_1.png)
 
@@ -174,11 +174,13 @@ apt upgrade -y
 apt install sudo
 ```
 
-Now we need to download the Build SDCard Script from Rootzoll. The version can be customized as you like. The latest version (as of block time 768745) is the 1.9.
+Now we need to download the Build SDCard Script from Rootzoll. The version can be customized as you like to a released version v1.12.1 or the dev version. 
 
 ```
-wget https://raw.githubusercontent.com/rootzoll/raspiblitz/v1.9/build_sdcard.sh
+wget [https://raw.githubusercontent.com/rootzoll/raspiblitz/v1.9/build_sdcard.sh](https://raw.githubusercontent.com/raspiblitz/raspiblitz/refs/heads/release-1.12.1/build_sdcard.sh)
+```
 or use latest dev version:
+```
 wget https://raw.githubusercontent.com/rootzoll/raspiblitz/dev/build_sdcard.sh
 ```
 
