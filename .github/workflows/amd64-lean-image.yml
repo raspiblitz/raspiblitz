@@ -9,6 +9,7 @@ on:
   push:
     branches: ['dev', 'v1.10']
     paths:
+      - '.github/workflows/amd64-lean-image.yml'
       - 'build_sdcard.sh'
       - 'home.admin/bitcoin.install.sh'
       - 'home.admin/tor.install.sh'
@@ -34,8 +35,10 @@ jobs:
       - name: Maximize build space
         uses: easimon/maximize-build-space@master
         with:
-          root-reserve-mb: 12288
-          temp-reserve-mb: 12288
+          # Keep conservative reserves and a smaller swap size so temp PV sizing stays positive.
+          root-reserve-mb: 4096
+          temp-reserve-mb: 2048
+          swap-size-mb: 1024
 
       - uses: actions/checkout@v4
 
@@ -82,7 +85,10 @@ jobs:
       - name: Upload the image and checksums
         uses: actions/upload-artifact@v4
         with:
-          name: raspiblitz-amd64-image-${{env.BUILD_DATE}}-${{env.BUILD_VERSION}}
+          name: >-
+            ${{ github.event_name == 'pull_request' &&
+            format('UNTRUSTED-PR-{0}-{1}-', github.event.pull_request.number,
+            github.event.pull_request.head.repo.owner.login) || '' }}raspiblitz-amd64-image-${{env.BUILD_DATE}}-${{env.BUILD_VERSION}}
           path: |
             ${{github.workspace}}/ci/amd64/builds/raspiblitz-amd64-debian-lean-qemu/raspiblitz-amd64-debian-lean.img.sha256
             ${{github.workspace}}/ci/amd64/builds/raspiblitz-amd64-debian-lean-qemu/raspiblitz-amd64-debian-lean.img.gz
