@@ -189,8 +189,9 @@ And run:
 
 ```
 sudo bash build_sdcard.sh
-
+```
 or for example modify to use the minimal version, headless and no wifi:
+```
 sudo bash build_sdcard.sh --fatpack 0 --wifi-region off --display headless
 ```
 
